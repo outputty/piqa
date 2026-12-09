@@ -1,0 +1,396 @@
+/** Whether a question still waits for the user's final answer. */
+export type QuestionStatus = "open" | "final";
+
+/** One line of a question's thread: the user, the question's agent, or the session that asked it. */
+export interface ThreadMessage {
+  from: "user" | "agent" | "session";
+  text: string;
+}
+
+/** One choice the asking session offers, shown in the window as it was asked. */
+export interface QuestionOption {
+  label: string;
+  detail?: string;
+  /** What exactly the option does, as an example, and why it is suggested or not; opens under the option. */
+  context?: string;
+}
+
+/** A question the session asked, with its place in the tree and its thread. */
+export interface Question {
+  code: string;
+  parent?: string;
+  question: string;
+  /** The lead under the question: what it is about and why it is asked, as markdown. */
+  description?: string;
+  example?: string;
+  options: QuestionOption[];
+  blocking: boolean;
+  /** The section the window lists it under, such as `Export`; a follow-up is always in its parent's section. */
+  section?: string;
+  /** The questions that must be answered first, or `all` for every other question, such as for "Ready to file?". */
+  waitsFor?: WaitsFor;
+  /** Lets the user pick several options rather than one. */
+  multiple?: boolean;
+  /** Groups of option letters of which the user may pick at most one, such as `[["A", "B"]]`. */
+  exclusive?: string[][];
+  status: QuestionStatus;
+  answer?: string;
+  /** What the user added to a picked option, such as "but keep the old CSV too". */
+  notes?: string;
+  thread: ThreadMessage[];
+}
+
+/** What the ask tool passes in; the board assigns the code. */
+export interface AskInput {
+  question: string;
+  description?: string;
+  example?: string;
+  options?: QuestionOption[];
+  parent?: string;
+  blocking?: boolean;
+  section?: string;
+  waitsFor?: WaitsFor;
+  multiple?: boolean;
+  exclusive?: string[][];
+}
+
+/** What a question's agent may rewrite while it clarifies the question with the user. */
+export interface Revision {
+  question?: string;
+  description?: string;
+  example?: string;
+  options?: QuestionOption[];
+  multiple?: boolean;
+  exclusive?: string[][];
+}
+
+/** The questions one question waits for: their codes, or `all` for every other question on the board. */
+export type WaitsFor = string[] | "all";
+
+/** A question and its depth in the tree, in the order the panel lists them. */
+export interface TreeRow {
+  question: Question;
+  depth: number;
+}
+
+/** One message from the user or the session, and every agent reply up to the next one. */
+export interface Round {
+  number: number;
+  messages: ThreadMessage[];
+}
+
+const FIRST_CHILD_LETTER = "a".charCodeAt(0);
+/** The section of a question asked without one. */
+export const DEFAULT_SECTION = "General";
+/** How far a follow-up may hang below a top question: `Q1` → `Q1a` → `Q1aa`. */
+export const MAX_DEPTH = 2;
+
+/**
+ * Holds the questions one session asked, as a tree: a follow-up hangs under the question it follows, so questions
+ * branch the way a plan's decisions do.
+ *
+ * Examples:
+ *   const board = new QuestionBoard();
+ *   board.ask({ question: "Where does the rebuild run?" }).code;          // "Q1"
+ *   board.ask({ question: "When does the backup run?", parent: "Q1" }).code; // "Q1a"
+ */
+export class QuestionBoard {
+  private readonly questions = new Map<string, Question>();
+
+  /** Restores a board from the questions a session stored. */
+  constructor(snapshot: Question[] = []) {
+    for (const question of snapshot) this.questions.set(question.code, question);
+  }
+
+  /**
+   * Adds a question, coded `Q<n>` at the top level and `<parent><letter>` under a parent.
+   *
+   * Raises:
+   *   Error: when the parent code names no question on the board.
+   */
+  ask(input: AskInput): Question {
+    // A follow-up must hang under a question that exists, or the tree loses it.
+    if (input.parent !== undefined) this.get(input.parent);
+    // A deeper tree stops being readable in the panel, so a follow-up goes at most two levels below the top.
+    if (input.parent !== undefined && this.depthOf(input.parent) >= MAX_DEPTH) {
+      throw new Error(
+        `${input.parent} is already ${MAX_DEPTH} levels below the top; ask a follow-up of its parent, or a new top question`,
+      );
+    }
+    // A question can only wait for questions the board holds, or it would never become answerable.
+    if (Array.isArray(input.waitsFor)) for (const code of input.waitsFor) this.get(code);
+    requireLetters(input.options ?? [], input.exclusive);
+    const question: Question = {
+      code: this.nextCode(input.parent),
+      parent: input.parent,
+      question: input.question,
+      description: input.description,
+      example: input.example,
+      options: input.options ?? [],
+      blocking: input.blocking ?? false,
+      // A follow-up stays with its parent, or the section would split the tree it hangs in.
+      section: input.parent !== undefined ? this.get(input.parent).section : input.section?.trim() || DEFAULT_SECTION,
+      waitsFor: input.waitsFor,
+      multiple: input.multiple ?? false,
+      exclusive: input.exclusive ?? [],
+      status: "open",
+      thread: [],
+    };
+    this.questions.set(question.code, question);
+    return question;
+  }
+
+  /**
+   * Returns the question with this code.
+   *
+   * Raises:
+   *   Error: when no question has the code.
+   */
+  get(code: string): Question {
+    const question = this.questions.get(code);
+    // A code the board never gave out is a typo or a question from another session.
+    if (!question)
+      throw new Error(`no question ${code}; the board holds ${[...this.questions.keys()].join(", ") || "none"}`);
+    return question;
+  }
+
+  /** Lists the questions parent first, each child under its parent, in the order they were asked. */
+  tree(): TreeRow[] {
+    return this.childrenOf(undefined).flatMap((question) => this.branch(question, 0));
+  }
+
+  /** Returns how many levels a question sits below the top. */
+  depthOf(code: string): number {
+    const parent = this.get(code).parent;
+    return parent === undefined ? 0 : this.depthOf(parent) + 1;
+  }
+
+  /** Returns the top question a question hangs under, or the question itself at the top. */
+  rootOf(code: string): string {
+    const parent = this.get(code).parent;
+    return parent === undefined ? code : this.rootOf(parent);
+  }
+
+  /** Splits a question's thread into rounds: each message from the user or the session starts one. */
+  roundsOf(code: string): Round[] {
+    return this.get(code).thread.reduce<Round[]>((rounds, message) => {
+      const startsRound = message.from !== "agent" || rounds.length === 0;
+      if (startsRound) return [...rounds, { number: rounds.length + 1, messages: [message] }];
+      rounds[rounds.length - 1].messages.push(message);
+      return rounds;
+    }, []);
+  }
+
+  /** Adds a line to a question's thread. */
+  addMessage(code: string, message: ThreadMessage): void {
+    this.get(code).thread.push(message);
+  }
+
+  /**
+   * Finds the option a lone letter names, such as `b` for the second option.
+   *
+   * Returns:
+   *   The option's index, or -1 when the text is not a lone letter of one of the question's options.
+   */
+  optionIndex(code: string, text: string): number {
+    const options = this.get(code).options;
+    const letter = text.trim();
+    // Only a single letter can name an option; anything longer is the user's own words.
+    if (!/^[a-z]$/i.test(letter)) return -1;
+    const index = letter.toUpperCase().charCodeAt(0) - 65;
+    return index < options.length ? index : -1;
+  }
+
+  /** Reads an answer given by an option's letter as that option, `B. Parquet`; other text stays as written. */
+  resolveAnswer(code: string, answer: string): string {
+    const index = this.optionIndex(code, answer);
+    if (index < 0) return answer;
+    return `${String.fromCharCode(65 + index)}. ${this.get(code).options[index].label}`;
+  }
+
+  /**
+   * Records the user's final answer, with the notes they added to it.
+   *
+   * Raises:
+   *   Error: when the question is already final, since a second answer would hide which one the session acted on.
+   */
+  finalize(code: string, answer: string, notes?: string): void {
+    const question = this.get(code);
+    // The session acts on one final answer; reopening is how a question takes another.
+    if (question.status === "final") throw new Error(`${code} is already answered: ${question.answer}`);
+    this.requireAnswerable(code);
+    const resolved = this.resolveAnswer(code, answer);
+    question.status = "final";
+    question.answer = resolved;
+    question.notes = notes || undefined;
+    question.thread.push({ from: "user", text: `answer: ${resolved}${notes ? ` - ${notes}` : ""}` });
+  }
+
+  /**
+   * Opens a final question again, with the asking session's reason in its thread.
+   *
+   * Raises:
+   *   Error: when the question is still open.
+   */
+  reopen(code: string, why: string): void {
+    const question = this.get(code);
+    // Only an answer the session has seen can be sent back.
+    if (question.status === "open") throw new Error(`${code} is still open`);
+    question.status = "open";
+    question.answer = undefined;
+    question.notes = undefined;
+    question.thread.push({ from: "session", text: `reopened: ${why}` });
+  }
+
+  /**
+   * Lists the unanswered questions a question still waits for. A named question counts with its follow-ups, which
+   * refine it; `all` covers every other question except those that also wait for all, which would wait for each other.
+   */
+  waitingOn(code: string): string[] {
+    const waitsFor = this.get(code).waitsFor;
+    if (!waitsFor) return [];
+    const others = [...this.questions.values()].filter((question) => question.code !== code);
+    const awaited =
+      waitsFor === "all"
+        ? others.filter((question) => question.waitsFor !== "all")
+        : others.filter((question) => waitsFor.some((awaited) => this.rootsAt(question.code, awaited)));
+    return awaited.filter((question) => question.status === "open").map((question) => question.code);
+  }
+
+  /**
+   * Checks that a question waits for no unanswered question.
+   *
+   * Raises:
+   *   Error: naming the questions to answer first, since an answer that depends on them only means something once they
+   *   are settled.
+   */
+  requireAnswerable(code: string): void {
+    const waiting = this.waitingOn(code);
+    if (waiting.length) throw new Error(`${code} waits for ${waiting.join(", ")}: answer those first`);
+  }
+
+  /** Lists the answered questions that wait for this one, so reopening it can reopen them too. */
+  dependentsOf(code: string): string[] {
+    return [...this.questions.values()]
+      .filter((question) => question.code !== code && question.status === "final" && question.waitsFor)
+      .filter((question) =>
+        question.waitsFor === "all"
+          ? this.get(code).waitsFor !== "all"
+          : question.waitsFor!.some((awaited) => this.rootsAt(code, awaited)),
+      )
+      .map((question) => question.code);
+  }
+
+  /**
+   * Rewrites an open question as its agent clarified it with the user, and notes what changed in its thread.
+   *
+   * Raises:
+   *   Error: when the question is answered, since its answer was given to the words it had, or when an exclusive
+   *   group names a letter past the options.
+   */
+  revise(code: string, revision: Revision): void {
+    const question = this.get(code);
+    // An answered question was answered as it stood; the user undoes the answer before it can change.
+    if (question.status === "final") throw new Error(`${code} is answered; undo the answer before revising it`);
+    const options = revision.options ?? question.options;
+    requireLetters(options, revision.exclusive ?? question.exclusive);
+    const changed = Object.keys(revision).filter((key) => revision[key as keyof Revision] !== undefined);
+    Object.assign(question, Object.fromEntries(changed.map((key) => [key, revision[key as keyof Revision]])));
+    question.thread.push({ from: "agent", text: `revised: the ${changed.join(", ")}` });
+  }
+
+  /**
+   * Turns the options the user picked into the answer the session reads, such as `A. CSV; C. JSON`.
+   *
+   * Raises:
+   *   Error: when no option is picked, several are picked for a question that takes one, or two picks exclude each
+   *   other.
+   */
+  choiceAnswer(code: string, picks: number[]): string {
+    const question = this.get(code);
+    // An answer by option needs at least one option.
+    if (picks.length === 0) throw new Error(`pick an option of ${code} first`);
+    // A question that takes one option would otherwise record several.
+    if (picks.length > 1 && !question.multiple) throw new Error(`${code} takes one option`);
+    const letters = picks.map((pick) => String.fromCharCode(65 + pick));
+    for (const pick of picks) {
+      // A pick past the options names nothing the session asked.
+      if (!question.options[pick]) throw new Error(`${code} has no option ${String.fromCharCode(65 + pick)}`);
+    }
+    const clash = (question.exclusive ?? []).find(
+      (group) => group.filter((letter) => letters.includes(letter)).length > 1,
+    );
+    // Options in one exclusive group cannot both hold.
+    if (clash)
+      throw new Error(`${clash.filter((letter) => letters.includes(letter)).join(" and ")} exclude each other`);
+    return picks.map((pick) => `${String.fromCharCode(65 + pick)}. ${question.options[pick].label}`).join("; ");
+  }
+
+  /**
+   * Takes back the user's answer, with what it was in the thread, and opens the question again.
+   *
+   * Raises:
+   *   Error: when the question has no answer to take back.
+   */
+  withdraw(code: string): void {
+    const question = this.get(code);
+    // Only an answer can be taken back.
+    if (question.status === "open") throw new Error(`${code} has no answer to undo`);
+    question.thread.push({
+      from: "user",
+      text: `withdrew: ${question.answer}${question.notes ? ` - ${question.notes}` : ""}`,
+    });
+    question.status = "open";
+    question.answer = undefined;
+    question.notes = undefined;
+  }
+
+  /** Counts the open questions and the open ones a session waits on. */
+  countOpen(): { open: number; blocking: number } {
+    const open = [...this.questions.values()].filter((question) => question.status === "open");
+    return { open: open.length, blocking: open.filter((question) => question.blocking).length };
+  }
+
+  /** Returns every question, for the session to store. */
+  snapshot(): Question[] {
+    return structuredClone([...this.questions.values()]);
+  }
+
+  /** Tells whether a question is the given one or hangs somewhere under it. */
+  private rootsAt(code: string, ancestor: string): boolean {
+    if (code === ancestor) return true;
+    const parent = this.get(code).parent;
+    return parent !== undefined && this.rootsAt(parent, ancestor);
+  }
+
+  /** Lists the questions directly under a parent, or the top level for none. */
+  private childrenOf(parent: string | undefined): Question[] {
+    return [...this.questions.values()].filter((question) => question.parent === parent);
+  }
+
+  /** Lists a question and every question under it, with their depths. */
+  private branch(question: Question, depth: number): TreeRow[] {
+    return [{ question, depth }, ...this.childrenOf(question.code).flatMap((child) => this.branch(child, depth + 1))];
+  }
+
+  /** Returns the next free code at the top level or under a parent. */
+  private nextCode(parent: string | undefined): string {
+    const siblings = this.childrenOf(parent).length;
+    if (parent === undefined) return `Q${siblings + 1}`;
+    return parent + String.fromCharCode(FIRST_CHILD_LETTER + siblings);
+  }
+}
+
+/**
+ * Checks that every letter of the exclusive groups names one of the options.
+ *
+ * Raises:
+ *   Error: naming the first letter past the options, since a group with it could never be enforced.
+ */
+function requireLetters(options: QuestionOption[], exclusive: string[][] | undefined): void {
+  const letters = options.map((_option, index) => String.fromCharCode(65 + index));
+  const unknown = (exclusive ?? []).flat().find((letter) => !letters.includes(letter));
+  // A group naming an option that does not exist would never take effect.
+  if (unknown)
+    throw new Error(`exclusive names option ${unknown}, but the options are ${letters.join(", ") || "none"}`);
+}

@@ -1,0 +1,131 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import type { Revision } from "./board.ts";
+
+/** The environment flag a question agent runs under, so it registers no questions panel of its own. */
+export const QUESTION_AGENT_ENV = "OUTPUTTY_QUESTION_AGENT";
+/** The extension that gives a question's agent its `revise_question` tool. */
+const REVISE_EXTENSION = fileURLToPath(new URL("./revise.ts", import.meta.url));
+
+/** How a question agent is started and where its replies go. */
+export interface QuestionAgentOptions {
+  cwd: string;
+  /** `provider/id` of the model the asking session runs on; pi's default when absent. */
+  model?: string;
+  onReply: (text: string) => void;
+  onError: (message: string) => void;
+  /** Called with each revision the agent makes to its question with `revise_question`. */
+  onRevise: (revision: Revision) => void;
+}
+
+/**
+ * The agent the user talks to about one question: a `pi --mode rpc` child of its own, so the discussion never
+ * blocks the session that asked. It starts on the first message and keeps its conversation until stopped.
+ *
+ * Examples:
+ *   const agent = new QuestionAgent({ cwd, onReply: (text) => board.addMessage("Q1", { from: "agent", text }), onError });
+ *   agent.send("How is A different from two models?");
+ */
+export class QuestionAgent {
+  private child?: ChildProcess;
+  private buffer = "";
+  private replyParts: string[] = [];
+  private isRunning = false;
+
+  private readonly options: QuestionAgentOptions;
+
+  constructor(options: QuestionAgentOptions) {
+    this.options = options;
+  }
+
+  /** Sends the user's message; a message sent while the agent answers is queued as a follow-up. */
+  send(text: string): void {
+    const child = this.child ?? this.start();
+    const command = { type: "prompt", message: text, ...(this.isRunning ? { streamingBehavior: "followUp" } : {}) };
+    this.isRunning = true;
+    child.stdin?.write(JSON.stringify(command) + "\n");
+  }
+
+  /** Ends the agent's process; its conversation ends with it. */
+  stop(): void {
+    this.child?.stdin?.end();
+    this.child = undefined;
+  }
+
+  /** Starts the child process and wires its output to the reply callback. */
+  private start(): ChildProcess {
+    const model = this.options.model ? ["--model", this.options.model] : [];
+    const child = spawn("pi", ["--mode", "rpc", "--no-session", "-e", REVISE_EXTENSION, ...model], {
+      cwd: this.options.cwd,
+      env: { ...process.env, [QUESTION_AGENT_ENV]: "1" },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => this.readRecords(chunk));
+    child.on("error", (error) => this.options.onError(`question agent failed to start: ${error.message}`));
+    child.on("exit", (code) => this.handleExit(code));
+    this.child = child;
+    return child;
+  }
+
+  /** Splits stdout into JSON records on LF only, as the RPC framing requires. */
+  private readRecords(chunk: string): void {
+    this.buffer += chunk;
+    let end = this.buffer.indexOf("\n");
+    while (end >= 0) {
+      const line = this.buffer.slice(0, end).replace(/\r$/, "");
+      this.buffer = this.buffer.slice(end + 1);
+      this.handleRecord(line);
+      end = this.buffer.indexOf("\n");
+    }
+  }
+
+  /** Collects the assistant's text and hands the reply over once the agent settles. */
+  private handleRecord(line: string): void {
+    let record: {
+      type?: string;
+      success?: boolean;
+      error?: string;
+      message?: { role?: string; content?: { type: string; text?: string }[] };
+      toolName?: string;
+      args?: Revision;
+    };
+    try {
+      record = JSON.parse(line);
+    } catch {
+      // Stdout carries only protocol records; a line that is not JSON is not one of them.
+      return;
+    }
+    if (record.type === "response" && record.success === false) this.options.onError(`question agent: ${record.error}`);
+    if (record.type === "message_end" && record.message?.role === "assistant")
+      this.replyParts.push(textOf(record.message.content));
+    // The tool itself only acknowledges; the revision takes effect here, in the session that owns the question.
+    if (record.type === "tool_execution_start" && record.toolName === "revise_question" && record.args)
+      this.options.onRevise(record.args);
+    if (record.type === "agent_settled") this.finishReply();
+  }
+
+  /** Passes the settled reply on and clears it for the next turn. */
+  private finishReply(): void {
+    const reply = this.replyParts.filter(Boolean).join("\n\n");
+    this.replyParts = [];
+    this.isRunning = false;
+    if (reply) this.options.onReply(reply);
+  }
+
+  /** Reports an exit nobody asked for, since the user's next message would otherwise vanish. */
+  private handleExit(code: number | null): void {
+    const wasStopped = this.child === undefined;
+    this.child = undefined;
+    this.isRunning = false;
+    if (!wasStopped) this.options.onError(`question agent exited with code ${code}`);
+  }
+}
+
+/** Joins the text blocks of an assistant message. */
+function textOf(content: { type: string; text?: string }[] = []): string {
+  return content
+    .filter((block) => block.type === "text")
+    .map((block) => block.text ?? "")
+    .join("");
+}

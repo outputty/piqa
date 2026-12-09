@@ -1,0 +1,266 @@
+import hljs from "highlight.js/lib/common";
+import { Marked, type Tokens } from "marked";
+import { DEFAULT_SECTION, type Question, type QuestionBoard, type ThreadMessage, type TreeRow } from "./board.ts";
+
+/** What the window shows besides the board: the open question, the agents at work and the filter. */
+export interface PageView {
+  /** The question whose page is open; none shows the sidebar alone. */
+  active?: string;
+  thinking: ReadonlySet<string>;
+  hideAnswered: boolean;
+  /** The last refusal, such as an answer to a question that waits for others, shown until the next change. */
+  error?: string;
+}
+
+/** One question's row in a section of the Questions tab. */
+export interface PageRow {
+  code: string;
+  depth: number;
+  question: string;
+  status: "open" | "answered" | "blocking" | "waits";
+  /** The answer and notes, or the questions it waits for. */
+  badge: string;
+  /** An answered parent kept only so an open follow-up keeps its place while answered questions are hidden. */
+  isContext: boolean;
+  thinking: boolean;
+  rounds: number;
+  /** Whether follow-ups hang under it, so the sidebar can fold them away. */
+  hasChildren: boolean;
+  /** The unanswered questions it waits for, which the sidebar marks while the pointer rests on it. */
+  waitingOn: string[];
+}
+
+/** One step of the path from a question's section down to the question, as its page heads it. */
+export interface Breadcrumb {
+  code: string;
+  question: string;
+}
+
+/** One section of the Questions tab and its questions, in the order they were asked. */
+export interface PageSection {
+  name: string;
+  rows: PageRow[];
+}
+
+/** One option of a question, with its details as HTML. */
+export interface PageOption {
+  letter: string;
+  label: string;
+  detail?: string;
+  detailsHtml?: string;
+}
+
+/** A question's page: its example, its options or answer, and its whole history. */
+export interface PageQuestion {
+  code: string;
+  question: string;
+  section: string;
+  /** The questions above it, top question first, for the breadcrumbs that lead back to it. */
+  breadcrumbs: Breadcrumb[];
+  /** Its follow-ups, listed below its decision. */
+  children: PageRow[];
+  /** The question rendered as markdown, for the page's title. */
+  questionHtml: string;
+  /** The lead under the title, rendered as markdown. */
+  descriptionHtml?: string;
+  status: PageRow["status"];
+  exampleHtml?: string;
+  options: PageOption[];
+  /** Whether several options may be picked. */
+  multiple: boolean;
+  /** Groups of option indexes of which at most one may be picked. */
+  exclusive: number[][];
+  answer?: string;
+  notes?: string;
+  thinking: boolean;
+  history: PageMessageEntry[];
+}
+
+/** One entry of a question's history, labelled by who said it and what it was. */
+export interface PageMessageEntry {
+  from: "user" | "agent" | "session";
+  /** `You`, `You answered`, `You undid`, `Agent` or `Session reopened`. */
+  title: string;
+  html: string;
+}
+
+/** Everything the window draws, as the JSON its `render` function takes. */
+export interface PageState {
+  open: number;
+  blocking: number;
+  hideAnswered: boolean;
+  sections: PageSection[];
+  /** The open question's page. */
+  page?: PageQuestion;
+  active?: string;
+  error?: string;
+}
+
+/** A message the window sends back when the user acts in it. */
+export type PageMessage =
+  | { action: "open"; code: string }
+  | { action: "hideAnswered"; hide: boolean }
+  | { action: "answer"; code: string; options?: number[]; own?: string; notes?: string }
+  | { action: "undo"; code: string }
+  | { action: "chat"; code: string; text: string };
+
+/**
+ * Describes the board as the window draws it: the Questions tab's sections, answered questions left out when the user
+ * hides them, and the open question's page with its markdown rendered to safe HTML.
+ *
+ * Examples:
+ *   pageState(board, { active: "Q1", thinking: new Set(), hideAnswered: false }).page?.code; // "Q1"
+ */
+export function pageState(board: QuestionBoard, view: PageView): PageState {
+  const { open, blocking } = board.countOpen();
+  return {
+    open,
+    blocking,
+    hideAnswered: view.hideAnswered,
+    sections: sectionsOf(board, view),
+    page: view.active ? pageQuestion(board, board.get(view.active), view) : undefined,
+    active: view.active,
+    error: view.error,
+  };
+}
+
+/** Groups the shown rows by section, each section where its first question was asked, and drops an empty one. */
+function sectionsOf(board: QuestionBoard, view: PageView): PageSection[] {
+  const rows = shownRows(board, board.tree(), view.hideAnswered);
+  const sections = new Map<string, PageRow[]>();
+  for (const row of rows) {
+    const name = row.question.section ?? DEFAULT_SECTION;
+    sections.set(name, [...(sections.get(name) ?? []), pageRow(board, row, view)]);
+  }
+  return [...sections].map(([name, sectionRows]) => ({ name, rows: sectionRows }));
+}
+
+/** Keeps every row, or, with answered ones hidden, the open ones and the parents above them for their place. */
+function shownRows(board: QuestionBoard, rows: TreeRow[], hideAnswered: boolean): TreeRow[] {
+  if (!hideAnswered) return rows;
+  const kept = new Set<string>();
+  for (const row of rows.filter((row) => row.question.status === "open")) {
+    for (let code: string | undefined = row.question.code; code !== undefined; code = board.get(code).parent)
+      kept.add(code);
+  }
+  return rows.filter((row) => kept.has(row.question.code));
+}
+
+/** Describes one row of a section. */
+function pageRow(board: QuestionBoard, row: TreeRow, view: PageView): PageRow {
+  const question = row.question;
+  const waiting = board.waitingOn(question.code);
+  return {
+    code: question.code,
+    depth: row.depth,
+    question: question.question,
+    status: rowStatus(question, waiting),
+    badge: rowBadge(question, waiting),
+    isContext: view.hideAnswered && question.status === "final",
+    thinking: view.thinking.has(question.code),
+    rounds: board.roundsOf(question.code).length,
+    hasChildren: board.tree().some((other) => other.question.parent === question.code),
+    waitingOn: waiting,
+  };
+}
+
+/** Names a row's state: answered, waiting for others, blocking the session, or open. */
+function rowStatus(question: Question, waiting: string[]): PageRow["status"] {
+  if (question.status === "final") return "answered";
+  if (waiting.length) return "waits";
+  return question.blocking ? "blocking" : "open";
+}
+
+/** Writes a row's badge: the answer with its notes, the questions it waits for, or its state. */
+function rowBadge(question: Question, waiting: string[]): string {
+  if (question.status === "final") return "✓ " + question.answer + (question.notes ? " · " + question.notes : "");
+  if (waiting.length) return "waits for " + waiting.join(", ");
+  return question.blocking ? "BLOCKING" : "open";
+}
+
+/** Describes a question's page, every message of its thread rendered to safe HTML. */
+function pageQuestion(board: QuestionBoard, question: Question, view: PageView): PageQuestion {
+  return {
+    code: question.code,
+    question: question.question,
+    section: question.section ?? DEFAULT_SECTION,
+    breadcrumbs: ancestorsOf(board, question).map((ancestor) => ({ code: ancestor.code, question: ancestor.question })),
+    children: board
+      .tree()
+      .filter((row) => row.question.parent === question.code)
+      .map((row) => pageRow(board, row, view)),
+    questionHtml: markdown.parseInline(question.question, { async: false }) as string,
+    status: rowStatus(question, board.waitingOn(question.code)),
+    descriptionHtml: question.description ? renderMarkdown(question.description) : undefined,
+    exampleHtml: question.example ? renderMarkdown(question.example) : undefined,
+    options: question.options.map((option, index) => ({
+      letter: String.fromCharCode(65 + index),
+      label: option.label,
+      detail: option.detail,
+      detailsHtml: option.context ? renderMarkdown(option.context) : undefined,
+    })),
+    multiple: question.multiple ?? false,
+    exclusive: (question.exclusive ?? []).map((group) => group.map((letter) => letter.charCodeAt(0) - 65)),
+    answer: question.answer,
+    notes: question.notes,
+    thinking: view.thinking.has(question.code),
+    history: question.thread.map(historyEntry),
+  };
+}
+
+/** Lists the questions above one, top question first. */
+function ancestorsOf(board: QuestionBoard, question: Question): Question[] {
+  if (question.parent === undefined) return [];
+  const parent = board.get(question.parent);
+  return [...ancestorsOf(board, parent), parent];
+}
+
+/** The prefixes the board writes before an answer, an undone answer and a reopening, and the title each gets. */
+const ENTRY_KINDS = [
+  { prefix: "answer: ", title: "You answered" },
+  { prefix: "withdrew: ", title: "You undid" },
+  { prefix: "reopened: ", title: "Session reopened" },
+  { prefix: "revised: ", title: "Agent revised" },
+];
+
+/** Labels one message of a thread by who said it and what it was, its words rendered to safe HTML. */
+function historyEntry(message: ThreadMessage): PageMessageEntry {
+  const kind = ENTRY_KINDS.find((entry) => message.text.startsWith(entry.prefix));
+  const text = kind ? message.text.slice(kind.prefix.length) : message.text;
+  const title = kind?.title ?? { user: "You", agent: "Agent", session: "Session" }[message.from];
+  return { from: message.from, title, html: renderMarkdown(text) };
+}
+
+const markdown = new Marked({
+  renderer: {
+    // Question text comes from a model; raw HTML in it could run script that answers questions in the user's name.
+    html: ({ text }: Tokens.HTML | Tokens.Tag) => escapeHtml(text),
+    code: ({ text, lang }: Tokens.Code) => {
+      const language = lang && hljs.getLanguage(lang) ? lang : undefined;
+      const body = language ? hljs.highlight(text, { language }).value : escapeHtml(text);
+      return `<pre><code class="hljs">${body}</code></pre>`;
+    },
+    link({ href, tokens }: Tokens.Link) {
+      const text = this.parser.parseInline(tokens);
+      // Only a web link opens; any other scheme, such as javascript:, stays plain text.
+      if (!/^https?:\/\//i.test(href)) return text;
+      return `<a href="${escapeHtml(href)}">${text}</a>`;
+    },
+    image: ({ text }: Tokens.Image) => escapeHtml(text),
+  },
+});
+
+/**
+ * Renders markdown to HTML the window can show: code blocks highlighted, raw HTML escaped and only web links kept.
+ *
+ * Examples:
+ *   renderMarkdown("```ts\nconst a = 1;\n```"); // '<pre><code class="hljs"><span class="hljs-keyword">const</span> a = …'
+ */
+export function renderMarkdown(text: string): string {
+  return markdown.parse(text, { async: false }) as string;
+}
+
+/** Escapes the characters HTML reads as markup. */
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (character) => `&#${character.charCodeAt(0)};`);
+}

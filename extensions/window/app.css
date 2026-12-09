@@ -1,0 +1,137 @@
+@import "tailwindcss";
+@source "./app.tsx";
+
+/* The colours the page is drawn in, light by default and dark when the system is. */
+@theme {
+  --color-page: #ffffff;
+  --color-fg: #1f2328;
+  --color-muted: #59636e;
+  --color-line: #d1d9e0;
+  --color-panel: #f6f8fa;
+  --color-accent: #0969da;
+  --color-ok: #1a7f37;
+  --color-warn: #9a6700;
+  --color-err: #cf222e;
+  --color-awaited: #fff8c5;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-page: #16181d;
+    --color-fg: #e6e8eb;
+    --color-muted: #8b949e;
+    --color-line: #30363d;
+    --color-panel: #1f232a;
+    --color-accent: #58a6ff;
+    --color-ok: #3fb950;
+    --color-warn: #d29922;
+    --color-err: #f85149;
+    --color-awaited: rgb(210 153 34 / 0.25);
+  }
+}
+
+@layer base {
+  html {
+    color-scheme: light dark;
+  }
+  body {
+    @apply flex h-screen flex-col bg-page text-base leading-relaxed text-fg;
+  }
+}
+
+@layer components {
+  /* Every page keeps to a readable measure, so it reads like a write-up rather than a dashboard. */
+  .measure {
+    @apply mx-auto w-full max-w-[84ch] px-6;
+  }
+
+  /* Markdown from pi arrives as HTML, so its elements are styled here rather than with classes on them. */
+  .md p {
+    @apply my-1.5;
+  }
+  .md h1 {
+    @apply mt-6 mb-2 text-[28px] font-bold;
+  }
+  .md h2 {
+    @apply mt-5 mb-1.5 text-[22px] font-semibold;
+  }
+  .md h3 {
+    @apply mt-4 mb-1 text-lg font-semibold;
+  }
+  .md :is(h4, h5, h6) {
+    @apply mt-3.5 mb-1 font-semibold;
+  }
+  .md :is(ul, ol) {
+    @apply list-outside pl-[1.4em];
+  }
+  .md ul {
+    @apply list-disc;
+  }
+  .md ol {
+    @apply list-decimal;
+  }
+  .md a {
+    @apply text-accent underline;
+  }
+  .md pre {
+    @apply my-2 overflow-auto rounded-md border border-line bg-panel px-3 py-2.5;
+  }
+  .md code {
+    @apply font-mono text-[13px];
+  }
+}
+
+/* highlight.js marks code tokens with these classes. */
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal {
+  color: #cf222e;
+}
+.hljs-string,
+.hljs-attr,
+.hljs-template-string {
+  color: #0a3069;
+}
+.hljs-number,
+.hljs-built_in,
+.hljs-type {
+  color: #0550ae;
+}
+.hljs-title {
+  color: #8250df;
+}
+.hljs-comment {
+  color: #6e7781;
+  font-style: italic;
+}
+.hljs-variable,
+.hljs-params {
+  color: #953800;
+}
+@media (prefers-color-scheme: dark) {
+  .hljs-keyword,
+  .hljs-selector-tag,
+  .hljs-literal {
+    color: #ff7b72;
+  }
+  .hljs-string,
+  .hljs-attr,
+  .hljs-template-string {
+    color: #a5d6ff;
+  }
+  .hljs-number,
+  .hljs-built_in,
+  .hljs-type {
+    color: #79c0ff;
+  }
+  .hljs-title {
+    color: #d2a8ff;
+  }
+  .hljs-comment {
+    color: #8b949e;
+  }
+  .hljs-variable,
+  .hljs-params {
+    color: #ffa657;
+  }
+}

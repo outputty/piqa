@@ -1,0 +1,52 @@
+{
+  "name": "@outputty/piqa",
+  "version": "0.1.0",
+  "description": "Non-blocking Q&A extension for pi: ask, reopen_question, per-question agents, and a native Glimpse questions window.",
+  "keywords": [
+    "pi-package"
+  ],
+  "license": "Unlicense",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/outputty/piqa.git"
+  },
+  "homepage": "https://github.com/outputty/piqa#readme",
+  "files": [
+    "extensions",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "build": "esbuild extensions/window/app.tsx --bundle --minify --format=iife --jsx=automatic --jsx-import-source=preact --outfile=extensions/window/app.built.js && tailwindcss -i extensions/window/app.css -o extensions/window/app.built.css --minify",
+    "pretest": "pnpm build",
+    "prepack": "pnpm build",
+    "test": "node --test '__tests__/*.test.mjs'"
+  },
+  "dependencies": {
+    "glimpseui": "^0.8.1",
+    "highlight.js": "^11.12.0",
+    "marked": "^18.4.1"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-tui": "1.8.0",
+    "@tailwindcss/cli": "^4.3.5",
+    "esbuild": "^0.28.2",
+    "preact": "^11.3.0",
+    "prettier": "^3.9.4",
+    "tailwindcss": "^4.3.5"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  }
+}

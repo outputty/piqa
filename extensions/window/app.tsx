@@ -1,0 +1,444 @@
+import { render, type ComponentChildren } from "preact";
+import { useReducer } from "preact/hooks";
+import type { Breadcrumb, PageMessage, PageMessageEntry, PageQuestion, PageRow, PageState } from "../page.ts";
+
+declare global {
+  interface Window {
+    glimpse: { send(message: PageMessage): void };
+    render(state: PageState): void;
+  }
+}
+
+/** One question's work in progress on the page: the options checked and the text in the Ask box. */
+interface Draft {
+  picks: Set<number>;
+  text: string;
+}
+
+// What the page itself remembers between pushes from pi: each question's draft, folded rows and history entries, the
+// waiting question the pointer rests on, and the Ask box's height. Drafts survive every
+// update, so a reply landing mid-sentence loses nothing typed.
+const ui = {
+  drafts: new Map<string, Draft>(),
+  folded: new Set<string>(),
+  collapsed: new Set<string>(),
+  /** The waiting question the pointer rests on, whose unanswered questions are marked. */
+  hovered: undefined as string | undefined,
+  askHeight: 60,
+};
+const SMALLEST_ASK = 38;
+const STATUS_MARK = { open: "○", blocking: "●", waits: "◌", answered: "✓" };
+const STATUS_TEXT = { open: "", blocking: "text-warn", waits: "text-muted", answered: "text-ok" };
+const FROM_BORDER = { user: "border-accent", agent: "border-ok", session: "border-warn" };
+const FROM_TEXT = { user: "text-accent", agent: "text-ok", session: "text-warn" };
+let refresh = () => {};
+
+const send = (message: PageMessage) => window.glimpse.send(message);
+const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
+const stopping = (handler: () => void) => (event: Event) => {
+  event.stopPropagation();
+  handler();
+};
+
+function draftOf(code: string): Draft {
+  if (!ui.drafts.has(code)) ui.drafts.set(code, { picks: new Set(), text: "" });
+  return ui.drafts.get(code)!;
+}
+
+/** Adds a key to a set or takes it out, and redraws: every fold and pick goes through here. */
+function toggle<Key>(set: Set<Key>, key: Key): void {
+  if (set.has(key)) set.delete(key);
+  else set.add(key);
+  refresh();
+}
+
+// Pi pushes the whole state on every change; Preact turns it into the smallest change to the page.
+window.render = (state) => render(<App state={state} />, document.body);
+
+function App({ state }: { state: PageState }) {
+  const [, bump] = useReducer((count: number) => count + 1, 0);
+  refresh = () => bump(undefined);
+  return (
+    <>
+      {state.error && <div class="mx-3.5 my-2 rounded-md border border-err px-2.5 py-1.5 text-err">{state.error}</div>}
+      <div class="grid min-h-0 flex-1 grid-cols-[270px_1fr]">
+        <aside class="sidebar flex min-h-0 flex-col border-r border-line bg-panel text-sm">
+          <Sidebar state={state} />
+        </aside>
+        <main class="flex min-h-0 flex-col">
+          {state.page ? (
+            <Page key={state.page.code} question={state.page} />
+          ) : (
+            <div class="scroll flex-1 overflow-auto">
+              <p class="measure pt-10 text-muted">Open a question from the sidebar.</p>
+            </div>
+          )}
+        </main>
+      </div>
+    </>
+  );
+}
+
+/** Shows HTML that renderMarkdown escaped and filtered on the pi side; no other HTML reaches here. */
+const Markdown = ({ html }: { html: string }) => <div class="md" dangerouslySetInnerHTML={{ __html: html }} />;
+const Part = ({ title, children }: { title: string; children: ComponentChildren }) => (
+  <>
+    <h2 class="part mt-9 mb-2.5 border-b border-line pb-1.5 text-2xl font-semibold">{title}</h2>
+    {children}
+  </>
+);
+const Caret = ({ open, blank, onClick }: { open: boolean; blank?: boolean; onClick?: (event: Event) => void }) => (
+  <span class="caret w-3 shrink-0 cursor-pointer text-muted" onClick={onClick}>
+    {blank ? "" : open ? "▾" : "▸"}
+  </span>
+);
+
+// The sidebar holds every question as a page in a tree under its section, as Notion's does; a follow-up folds under
+// its parent, and Hide answered sits at its foot.
+function Sidebar({ state }: { state: PageState }) {
+  // The rows below a folded question, those deeper than it, stay out of sight until it unfolds.
+  const visible = (rows: PageRow[]) => {
+    let foldedAt: number | undefined;
+    return rows.filter((item) => {
+      if (foldedAt !== undefined && item.depth > foldedAt) return false;
+      foldedAt = ui.folded.has(item.code) ? item.depth : undefined;
+      return true;
+    });
+  };
+  // The questions to mark come from the latest state, so one answered while the pointer rests stops being marked.
+  const hovered = state.sections.flatMap((section) => section.rows).find((item) => item.code === ui.hovered);
+  const awaited = new Set(hovered?.waitingOn ?? []);
+  return (
+    <>
+      <div class="flex-1 overflow-auto px-2 py-2.5">
+        {state.sections.length === 0 && (
+          <p class="text-muted">{state.hideAnswered ? "Every question is answered." : "No questions yet."}</p>
+        )}
+        {state.sections.map((section) => (
+          <>
+            <div class="section mx-1.5 mt-3.5 mb-1 text-xs font-semibold tracking-wider text-muted uppercase first:mt-0.5">
+              {section.name}
+            </div>
+            {visible(section.rows).map((item) => (
+              <Row
+                key={item.code}
+                item={item}
+                depth={item.depth}
+                active={state.active}
+                isAwaited={awaited.has(item.code)}
+              />
+            ))}
+          </>
+        ))}
+      </div>
+      <label class="flex cursor-pointer items-center gap-1.5 border-t border-line px-3.5 py-2 text-[13px] text-muted">
+        <input
+          type="checkbox"
+          id="hide-answered"
+          checked={state.hideAnswered}
+          onChange={(event) => send({ action: "hideAnswered", hide: event.currentTarget.checked })}
+        />
+        Hide answered
+      </label>
+    </>
+  );
+}
+
+// One question as a line: in the sidebar's tree at its depth, with a caret that folds its follow-ups; on a page,
+// among the follow-ups, with its badge. Resting the pointer on one that waits marks the questions it waits for.
+function Row({
+  item,
+  depth,
+  active,
+  isAwaited,
+}: {
+  item: PageRow;
+  depth?: number;
+  active?: string;
+  isAwaited?: boolean;
+}) {
+  const inTree = depth !== undefined;
+  const canFold = inTree && item.hasChildren;
+  const waits = item.waitingOn.length > 0;
+  const mark = () => ((ui.hovered = item.code), refresh());
+  const unmark = () => ((ui.hovered = undefined), refresh());
+  return (
+    <div
+      class={cx(
+        "row flex items-baseline gap-1.5 rounded-md px-2 py-0.5",
+        item.status === "waits" ? "cursor-default text-muted" : "cursor-pointer hover:bg-line",
+        active === item.code && "selected bg-line",
+        isAwaited && "awaited bg-awaited",
+      )}
+      title={item.badge}
+      data-code={item.code}
+      data-status={item.status}
+      style={inTree ? { paddingLeft: 6 + depth * 16 + "px" } : undefined}
+      // A question that waits for others does not open until they are answered.
+      onClick={item.status === "waits" ? undefined : () => send({ action: "open", code: item.code })}
+      onMouseEnter={waits ? mark : undefined}
+      onMouseLeave={waits ? unmark : undefined}
+    >
+      <Caret
+        open={!ui.folded.has(item.code)}
+        blank={!canFold}
+        onClick={canFold ? stopping(() => toggle(ui.folded, item.code)) : undefined}
+      />
+      <span class={cx("w-3 shrink-0", STATUS_TEXT[item.status] || "text-muted")}>{STATUS_MARK[item.status]}</span>
+      <span class="font-bold">{item.code}</span>
+      <span class={cx("flex-1 truncate", item.isContext && "text-muted")}>{item.question}</span>
+      {item.thinking && <span class="text-muted">…</span>}
+      {!inTree && (
+        <span class={cx("text-xs whitespace-nowrap", STATUS_TEXT[item.status] || "text-muted")}>{item.badge}</span>
+      )}
+    </div>
+  );
+}
+
+// A question is a page that reads like a report: breadcrumbs back to its top question, the title, its lead and its
+// example with no heading of their own, then each option as a subsection, the answer, the discussion and the
+// follow-ups, with the Ask box below.
+function Page({ question }: { question: PageQuestion }) {
+  return (
+    <>
+      <div class="scroll flex-1 overflow-auto">
+        <article class="measure pt-10 pb-12">
+          <Breadcrumbs question={question} />
+          <h1
+            class="question mt-1 mb-5 text-[40px] leading-tight font-bold"
+            dangerouslySetInnerHTML={{ __html: question.questionHtml }}
+          />
+          {question.descriptionHtml && (
+            <div class="lead mb-6 text-lg text-muted">
+              <Markdown html={question.descriptionHtml} />
+            </div>
+          )}
+          {question.exampleHtml && <Markdown html={question.exampleHtml} />}
+          <Part title="Options">
+            <Options question={question} />
+          </Part>
+          {question.answer && (
+            <Part title="Answer">
+              <Answered question={question} />
+            </Part>
+          )}
+          <Part title="Discussion">
+            {question.history.length === 0 && <p class="text-muted">No discussion yet: ask its agent below.</p>}
+            {question.history.map((entry, index) => (
+              <Entry key={index} question={question} entry={entry} index={index} />
+            ))}
+            {question.thinking && <p class="text-muted">agent is thinking…</p>}
+          </Part>
+          {question.children.length > 0 && (
+            <Part title="Follow-ups">
+              {question.children.map((child) => (
+                <Row key={child.code} item={child} />
+              ))}
+            </Part>
+          )}
+        </article>
+      </div>
+      <Composer question={question} />
+    </>
+  );
+}
+
+const Breadcrumbs = ({ question }: { question: PageQuestion }) => (
+  <nav class="breadcrumbs mb-2.5 flex flex-wrap gap-1.5 text-[13px] text-muted">
+    <span>{question.section}</span>
+    {question.breadcrumbs.map((ancestor: Breadcrumb) => (
+      <>
+        <span>/</span>
+        <a
+          class="max-w-[30ch] cursor-pointer truncate hover:text-fg hover:underline"
+          data-crumb={ancestor.code}
+          onClick={() => send({ action: "open", code: ancestor.code })}
+        >
+          {ancestor.code} {ancestor.question}
+        </a>
+      </>
+    ))}
+    <span>/</span>
+    <span class="font-semibold text-fg">{question.code}</span>
+  </nav>
+);
+
+const Answered = ({ question }: { question: PageQuestion }) => (
+  <div class="my-3 flex items-center gap-3 font-semibold text-ok">
+    <span>
+      ✓ {question.answer}
+      {question.notes ? " · " + question.notes : ""}
+    </span>
+    <button
+      class="rounded-md border border-line px-2.5 py-0.5 text-[13px] font-normal text-muted"
+      data-undo={question.code}
+      title="Open the question again; the session corrects what depended on the answer"
+      onClick={() => send({ action: "undo", code: question.code })}
+    >
+      Undo answer
+    </button>
+  </div>
+);
+
+// Each entry says who spoke and what it was, and folds to its title line with a click on it.
+function Entry({ question, entry, index }: { question: PageQuestion; entry: PageMessageEntry; index: number }) {
+  const key = question.code + ":" + index;
+  const isOpen = !ui.collapsed.has(key);
+  return (
+    <div
+      class={cx("entry my-2.5 border-l-3 py-1 pl-3", FROM_BORDER[entry.from], !isOpen && "collapsed")}
+      data-entry={index}
+    >
+      <div
+        class={cx(
+          "entry-head flex cursor-pointer gap-1.5 text-xs font-semibold tracking-wide uppercase select-none",
+          FROM_TEXT[entry.from],
+        )}
+        onClick={() => toggle(ui.collapsed, key)}
+      >
+        <Caret open={isOpen} />
+        <span>{entry.title}</span>
+      </div>
+      {isOpen && <Markdown html={entry.html} />}
+    </div>
+  );
+}
+
+// The option that keeps another from being picked: one in the same exclusive group that is already picked.
+function excluder(question: PageQuestion, index: number): number | undefined {
+  const group = question.exclusive.find((members) => members.includes(index)) ?? [];
+  return [...draftOf(question.code).picks].find((pick) => pick !== index && group.includes(pick));
+}
+
+function togglePick(question: PageQuestion, index: number): void {
+  const picks = draftOf(question.code).picks;
+  // A question that takes one option swaps the pick rather than adding to it.
+  if (!picks.has(index) && !question.multiple) picks.clear();
+  toggle(picks, index);
+}
+
+// The options, each a subsection with its details in full, as a report lays out the choices before a decision. An
+// open question puts a pick box in each heading; an answered one shows the options as they were.
+function Options({ question }: { question: PageQuestion }) {
+  const groups = question.exclusive
+    .map((group) => group.map((index) => question.options[index].letter).join(" and ") + " exclude each other")
+    .join("; ");
+  const rule =
+    (question.multiple ? "Pick any options" : "Pick one option") +
+    (groups ? "; " + groups : "") +
+    ", then press Enter in the box below.";
+  return (
+    <>
+      {!question.answer && <p class="rule mt-1.5 text-sm text-muted">{rule}</p>}
+      {question.options.map((option, index) => {
+        const isPicked = draftOf(question.code).picks.has(index);
+        const blocker = question.answer ? undefined : excluder(question, index);
+        return (
+          <section
+            key={index}
+            class={cx(
+              "option -mx-3 my-3 rounded-md px-3 py-2",
+              !question.answer && blocker === undefined && "cursor-pointer hover:bg-panel",
+              blocker !== undefined && "excluded opacity-45",
+            )}
+            data-option={index}
+            onClick={(event) => {
+              // The whole subsection picks the option, except a link in its details and an option another pick excludes.
+              if (question.answer || blocker !== undefined) return;
+              if ((event.target as Element).closest("a")) return;
+              togglePick(question, index);
+            }}
+          >
+            <h3 class={cx("flex items-baseline gap-2 text-xl font-semibold", isPicked && "text-accent")}>
+              {!question.answer && (
+                <input
+                  type={question.multiple ? "checkbox" : "radio"}
+                  class="cursor-pointer"
+                  data-pick={index}
+                  checked={isPicked}
+                  disabled={blocker !== undefined}
+                  title={blocker !== undefined ? "Unpick " + question.options[blocker].letter + " first" : undefined}
+                />
+              )}
+              <span class="font-bold">{option.letter}.</span> {option.label}
+              {blocker !== undefined && (
+                <span class="text-[13px] font-normal text-muted">excluded by {question.options[blocker].letter}</span>
+              )}
+            </h3>
+            {option.detail && <p class="my-1 text-muted">{option.detail}</p>}
+            {option.detailsHtml && <Markdown html={option.detailsHtml} />}
+          </section>
+        );
+      })}
+    </>
+  );
+}
+
+// One box for everything said about a question: with options checked, Enter answers with them and the text as notes;
+// a line starting with = answers in the user's own words; anything else goes to the question's agent.
+function Composer({ question }: { question: PageQuestion }) {
+  const draft = draftOf(question.code);
+  const submit = () => {
+    const text = draft.text.trim();
+    if (draft.picks.size)
+      send({ action: "answer", code: question.code, options: [...draft.picks], notes: text || undefined });
+    else if (text.startsWith("=")) send({ action: "answer", code: question.code, own: text.slice(1).trim() });
+    else if (text) send({ action: "chat", code: question.code, text });
+    else return;
+    draft.text = "";
+    draft.picks.clear();
+    refresh();
+  };
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== "Enter" || event.shiftKey) return;
+    event.preventDefault();
+    submit();
+  };
+  const placeholder = question.answer
+    ? "Ask " + question.code + "'s agent · Enter sends"
+    : "Ask " +
+      question.code +
+      "'s agent, or start with = to answer in your own words · Enter sends, with the checked options as your answer";
+  return (
+    <div class="bottom shrink-0 border-t border-line bg-page">
+      <Splitter />
+      <div class="measure pt-2 pb-2.5">
+        <textarea
+          class="block min-h-[38px] w-full resize-none rounded-md border border-line bg-page px-2.5 py-1.5"
+          placeholder={placeholder}
+          value={draft.text}
+          style={{ height: ui.askHeight + "px" }}
+          onInput={(event) => (draft.text = event.currentTarget.value)}
+          onKeyDown={onKeyDown}
+        />
+      </div>
+    </div>
+  );
+}
+
+// The line between the page and the Ask box: dragging it moves the box's top edge, a double click shrinks it.
+function Splitter() {
+  const resize = (height: number) => {
+    ui.askHeight = Math.max(SMALLEST_ASK, Math.min(window.innerHeight - 120, height));
+    refresh();
+  };
+  const drag = (start: MouseEvent) => {
+    start.preventDefault();
+    const from = ui.askHeight + start.clientY;
+    const move = (event: MouseEvent) => resize(from - event.clientY);
+    const stop = () => {
+      document.removeEventListener("mousemove", move);
+      document.removeEventListener("mouseup", stop);
+    };
+    document.addEventListener("mousemove", move);
+    document.addEventListener("mouseup", stop);
+  };
+  return (
+    <div
+      class="splitter relative -mt-[5px] h-[9px] cursor-row-resize after:absolute after:top-[3px] after:left-1/2 after:-ml-5 after:h-[3px] after:w-10 after:rounded-sm after:bg-line hover:after:bg-muted"
+      title="Drag to resize · double-click to shrink"
+      onMouseDown={drag}
+      onDblClick={() => resize(SMALLEST_ASK)}
+    />
+  );
+}

@@ -1,0 +1,636 @@
+import { Type } from "typebox";
+import {
+  getAgentDir,
+  type ExtensionAPI,
+  type ExtensionCommandContext,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import { join } from "node:path";
+import { QuestionAgent, QUESTION_AGENT_ENV } from "./agent.ts";
+import { QuestionBoard, type AskInput, type Question, type Revision } from "./board.ts";
+import { pageState, type PageMessage } from "./page.ts";
+import { readAddressed, readOptionAnswer, statusLine, type WindowState } from "./panel.ts";
+import { describeRecord, QuestionStore, type QuestionRecord } from "./store.ts";
+import { QuestionWindow } from "./window.ts";
+import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
+
+const ENTRY_TYPE = "questions";
+const WIDGET_KEY = "questions";
+/** Starts an answer in the user's own words: `@Q1 = JSON lines`. */
+const OWN_ANSWER = /^=\s*/;
+const CONTEXT_CHARS = 2000;
+const RECENT_REPLIES = 3;
+
+/**
+ * Lets a session ask the user questions without stopping: `ask` returns at once, the questions live in a native
+ * window that one status line above the editor opens, and the user answers there or starts a line with its code: `@Q1 …` talks to the question's own agent,
+ * `@Q1 B notes` or `@Q1 = …` answers it, which wakes the session to check the answer and go on or reopen it. A blocking question
+ * makes `ask` wait for the final answer.
+ */
+export default function orchestrateQuestions(pi: ExtensionAPI): void {
+  // A question agent is a pi child of its own; a panel there would let it ask questions nobody sees.
+  if (process.env[QUESTION_AGENT_ENV]) return;
+  const questions = new QuestionSession(pi);
+  questions.register();
+}
+
+/** The questions of one session: the board, each question's agent, the window and the waiting `ask` calls. */
+class QuestionSession {
+  private board = new QuestionBoard();
+  private readonly agents = new Map<string, QuestionAgent>();
+  private readonly thinking = new Set<string>();
+  private readonly waiters = new Map<string, (answer: string) => void>();
+  /** The question whose page is open in the window. */
+  private active?: string;
+  private hideAnswered = false;
+  private error?: string;
+  private panelTui?: { requestRender(): void };
+  private readonly window = new QuestionWindow({
+    onMessage: (message) => this.act(message),
+    onClosed: () => this.refresh(),
+  });
+  private store?: QuestionStore;
+  private ctx?: ExtensionContext;
+
+  private readonly pi: ExtensionAPI;
+
+  constructor(pi: ExtensionAPI) {
+    this.pi = pi;
+  }
+
+  /** Registers the tools, the input routing and the session hooks. */
+  register(): void {
+    this.pi.on("session_start", async (_event, ctx) => this.restore(ctx));
+    this.pi.on("session_tree", async (_event, ctx) => this.restore(ctx));
+    this.pi.on("session_shutdown", async () => {
+      this.stopAgents();
+      // A window left open would outlive the session and answer into nothing.
+      this.window.close();
+    });
+    this.registerAsk();
+    this.registerReopen();
+    this.pi.on("input", async (event, ctx) => this.route(event.text, ctx));
+    this.pi.registerCommand("questions", {
+      description:
+        "Resume another session's questions here, or add them as context: /questions [resume|context] [session id]",
+      handler: async (args, ctx) => this.takeUp(args, ctx),
+    });
+  }
+
+  /** Registers the tool the session asks with. */
+  private registerAsk(): void {
+    this.pi.registerTool({
+      name: "ask",
+      label: "Ask",
+      description:
+        "Asks the user one question. It returns at once with the question's code, and the final answer arrives later as a message; with blocking: true it waits for the final answer and returns it.",
+      promptSnippet: "Ask the user a question without stopping your work",
+      promptGuidelines: [
+        "Keep question to one short sentence, the page's title, and put what it is about and why it is asked in description.",
+        "Use ask for every question to the user, one call per question, with its own example and its options; give each option a context saying what exactly it does, with an example, and why it is suggested or not. Leave out an Other option: the user answers in their own words in the window's Ask box.",
+        "Give each top question a short section, such as Export or Permissions, reusing an earlier question's section where it fits, so the window groups questions by topic; a follow-up stays in its parent's section.",
+        "Pass parent to ask for a follow-up to an earlier question, so the questions form a tree; a follow-up goes at most two levels below a top question (Q1, Q1a, Q1aa).",
+        "Set blocking in ask only when the next step cannot start without the answer; otherwise keep working.",
+        'Set multiple in ask when the user may pick several options, and exclusive for options that cannot hold together, such as [["A", "B"]].',
+        'Set waitsFor in ask on a question that can only be answered after others, such as whether to file the ticket: the codes it depends on, or "all" for every other question.',
+      ],
+      parameters: Type.Object({
+        question: Type.String({ description: "The question itself, one short sentence; it is the page's title" }),
+        description: Type.Optional(
+          Type.String({
+            description: "The lead under the title, markdown: what the question is about and why it is asked",
+          }),
+        ),
+        example: Type.Optional(
+          Type.String({ description: "Its own end-to-end example, as the user would write it, with its output" }),
+        ),
+        options: Type.Optional(
+          Type.Array(
+            Type.Object({
+              label: Type.String(),
+              detail: Type.Optional(Type.String({ description: "A few words on what it changes and costs" })),
+              context: Type.Optional(
+                Type.String({
+                  description: "What exactly the option does, shown as an example, and why it is suggested or not",
+                }),
+              ),
+            }),
+          ),
+        ),
+        section: Type.Optional(
+          Type.String({ description: "The section the window lists the question under, such as Export" }),
+        ),
+        parent: Type.Optional(Type.String({ description: "The code of the question this one follows, such as Q1" })),
+        blocking: Type.Optional(Type.Boolean({ description: "Wait for the final answer before returning" })),
+        multiple: Type.Optional(Type.Boolean({ description: "Let the user pick several options" })),
+        exclusive: Type.Optional(
+          Type.Array(Type.Array(Type.String()), {
+            description: 'Groups of option letters of which the user may pick at most one, such as [["A", "B"]]',
+          }),
+        ),
+        waitsFor: Type.Optional(
+          Type.Union([Type.Array(Type.String()), Type.Literal("all")], {
+            description:
+              'The codes of the questions to answer first, such as ["Q1", "Q2"], or "all" for every other question',
+          }),
+        ),
+      }),
+      execute: async (_id, params: AskInput, signal, _onUpdate, ctx) => this.ask(params, signal, ctx),
+    });
+  }
+
+  /** Registers the tool the session sends an answer back with. */
+  private registerReopen(): void {
+    this.pi.registerTool({
+      name: "reopen_question",
+      label: "Reopen question",
+      description: "Sends a final answer back to the user, with why it does not fit, and opens the question again.",
+      promptGuidelines: [
+        "Use reopen_question when a final answer conflicts with a fact, a principle or the code, naming the conflict in why.",
+      ],
+      parameters: Type.Object({ code: Type.String(), why: Type.String() }),
+      execute: async (_id, params: { code: string; why: string }) => {
+        const dependents = this.board.dependentsOf(params.code);
+        this.board.reopen(params.code, params.why);
+        this.reopenDependents(params.code, dependents);
+        this.save();
+        const also = dependents.length ? `, with ${dependents.join(", ")} that wait for it` : "";
+        this.ctx?.ui.notify(`${params.code} reopened${also}: ${params.why}`, "warning");
+        return {
+          content: [
+            {
+              type: "text",
+              text: `${params.code} is open again${also}; each next final answer arrives as a message.`,
+            },
+          ],
+          details: {},
+        };
+      },
+    });
+  }
+
+  /** Adds a question, and waits for its final answer only when it blocks. */
+  private async ask(params: AskInput, signal: AbortSignal | undefined, ctx: ExtensionContext) {
+    this.ctx = ctx;
+    // The user answers in their own words in the Ask box, so a model-made Other option would only repeat it.
+    const options = params.options?.filter((option) => !/^other\b/i.test(option.label.trim()));
+    const question = this.board.ask({ ...params, options });
+    this.save();
+    if (!question.blocking) {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `${question.code} asked. Keep working; its final answer arrives as a message.`,
+          },
+        ],
+        details: { code: question.code },
+      };
+    }
+    const answer = await this.waitForAnswer(question.code, signal);
+    return {
+      content: [{ type: "text" as const, text: `Final answer to ${question.code}: ${answer}` }],
+      details: { code: question.code, answer },
+    };
+  }
+
+  /** Resolves with the final answer, or rejects when the run is aborted. */
+  private waitForAnswer(code: string, signal: AbortSignal | undefined): Promise<string> {
+    return new Promise((resolve, reject) => {
+      this.waiters.set(code, resolve);
+      signal?.addEventListener("abort", () => {
+        this.waiters.delete(code);
+        reject(new Error(`${code} was still open when the run was aborted`));
+      });
+    });
+  }
+
+  /** Sends the user's message to the question's agent, starting it with the question's brief the first time. */
+  private send(code: string, text: string): void {
+    const ctx = this.requireContext();
+    this.board.addMessage(code, { from: "user", text });
+    this.save();
+    const existing = this.agents.get(code);
+    const agent = existing ?? this.startAgent(code, ctx);
+    this.thinking.add(code);
+    this.refresh();
+    agent.send(existing ? text : this.brief(this.board.get(code), text, ctx));
+  }
+
+  /** Starts the agent for one question, on the asking session's model. */
+  private startAgent(code: string, ctx: ExtensionContext): QuestionAgent {
+    const agent = new QuestionAgent({
+      cwd: ctx.cwd,
+      model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+      onReply: (text) => this.receive(code, text),
+      onError: (message) => this.fail(code, message),
+      onRevise: (revision) => this.revise(code, revision),
+    });
+    this.agents.set(code, agent);
+    return agent;
+  }
+
+  /** Puts the agent's reply in the thread. */
+  private receive(code: string, text: string): void {
+    this.thinking.delete(code);
+    this.board.addMessage(code, { from: "agent", text });
+    this.save();
+  }
+
+  /** Rewrites the question as its agent revised it; a revision the board refuses shows in its thread instead. */
+  private revise(code: string, revision: Revision): void {
+    try {
+      this.board.revise(code, revision);
+    } catch (error) {
+      this.board.addMessage(code, {
+        from: "agent",
+        text: `could not revise the question: ${(error as Error).message}`,
+      });
+    }
+    this.save();
+  }
+
+  /** Shows an agent failure in the thread, where the user waits for its reply. */
+  private fail(code: string, message: string): void {
+    this.thinking.delete(code);
+    this.agents.delete(code);
+    this.board.addMessage(code, { from: "agent", text: message });
+    this.save();
+  }
+
+  /** Records the final answer, ends the question's agent, and hands the answer to the session. */
+  private finalize(code: string, answer: string, notes?: string): void {
+    this.board.finalize(code, answer, notes);
+    this.agents.get(code)?.stop();
+    this.agents.delete(code);
+    this.thinking.delete(code);
+    this.save();
+    this.deliver(this.board.get(code));
+  }
+
+  /** Returns the answer to a waiting `ask`, or wakes the session with it. */
+  private deliver(question: Question): void {
+    const waiter = this.waiters.get(question.code);
+    this.waiters.delete(question.code);
+    if (waiter) return waiter(question.answer ?? "");
+    const discussion = question.thread.filter((message) => message.from === "agent").at(-1)?.text;
+    this.wake("question-final", [
+      `Final answer to ${question.code} (${question.question}): ${question.answer}`,
+      ...(question.notes ? [`The user's notes on it: ${question.notes}`] : []),
+      ...(discussion ? [`The question's agent last said: ${discussion.slice(0, CONTEXT_CHARS)}`] : []),
+      `Check it against what you know. If it conflicts with a fact, a principle or the code, call reopen_question with ${question.code} and why; otherwise go on with it.`,
+    ]);
+  }
+
+  /**
+   * Takes a line that starts with a question's code away from the session: `@Q1` opens it in the window, `@Q1 B …`
+   * answers it with option B and the notes after it, `@Q1 = …` answers it in the user's own words, and `@Q1 …` goes to its agent.
+   */
+  private route(text: string, ctx: ExtensionContext): { action: "continue" | "handled" } {
+    const line = readAddressed(text);
+    // Only a line that starts with a code is the user's; everything else is for the session.
+    if (!line) return { action: "continue" };
+    this.ctx = ctx;
+    try {
+      this.address(line.code, line.rest);
+    } catch (error) {
+      ctx.ui.notify((error as Error).message, "error");
+      // A refused line, such as an answer to a question that waits for others, goes back so the user's words are not lost.
+      ctx.ui.setEditorText(text);
+    }
+    return { action: "handled" };
+  }
+
+  /** Expands, answers or discusses one question, as the user's line says. */
+  private address(code: string, rest: string): void {
+    // A blocked question neither opens, answers nor talks until the questions it waits for are answered.
+    this.board.requireAnswerable(code);
+    this.active = code;
+    if (!rest) return this.openWindow();
+    if (OWN_ANSWER.test(rest)) return this.finalize(code, this.ownAnswer(rest));
+    // An option's letter first, such as `@Q1 B keep the old CSV too`, answers with that option and the notes after it.
+    const picked = readOptionAnswer(this.board, code, rest);
+    if (picked) return this.finalize(code, String.fromCharCode(65 + picked.option), picked.notes);
+    this.send(code, rest);
+  }
+
+  /**
+   * Reads the words after `=` as the user's own answer.
+   *
+   * Raises:
+   *   Error: when nothing follows the `=`, since an empty answer tells the session nothing.
+   */
+  private ownAnswer(rest: string): string {
+    const answer = rest.replace(OWN_ANSWER, "").trim();
+    // An empty answer would close the question with nothing to act on.
+    if (!answer) throw new Error("Type your answer after the =, such as @Q1 = JSON lines");
+    return answer;
+  }
+
+  /** Writes the brief a question's agent starts from: the question, and what the asking session was doing. */
+  private brief(question: Question, text: string, ctx: ExtensionContext): string {
+    const parent = question.parent ? this.board.get(question.parent) : undefined;
+    return [
+      `You are the agent for question ${question.code}, asked by a pi session that keeps working while the user decides. Help the user decide: answer what they ask about this question, show examples, and run read-only checks or spikes that settle a fact. Edit no repo files. The user marks the answer final themselves. When the user's clarifying questions show that the question, its example or its options are unclear, incomplete or wrong, rewrite them with revise_question; the user is reading the question and sees the revision at once.`,
+      `Question ${question.code}: ${question.question}`,
+      ...(question.description ? [`About it: ${question.description}`] : []),
+      ...(question.example ? [`Example: ${question.example}`] : []),
+      ...question.options.map(
+        (option, index) =>
+          `Option ${String.fromCharCode(65 + index)}: ${option.label}${option.detail ? " - " + option.detail : ""}`,
+      ),
+      ...(parent
+        ? [`It follows ${parent.code}: ${parent.question}${parent.answer ? " (answered: " + parent.answer + ")" : ""}`]
+        : []),
+      `What the asking session was doing:\n${this.sessionContext(ctx)}`,
+      ...(question.thread.length > 1
+        ? [
+            `The discussion so far:\n${question.thread
+              .slice(0, -1)
+              .map((message) => `${message.from}: ${message.text}`)
+              .join("\n")}`,
+          ]
+        : []),
+      `The user says: ${text}`,
+    ].join("\n\n");
+  }
+
+  /** Reads the session's first user message and its latest replies, the context a question agent needs. */
+  private sessionContext(ctx: ExtensionContext): string {
+    const messages = ctx.sessionManager
+      .getBranch()
+      .filter((entry: any) => entry.type === "message")
+      .map((entry: any) => ({ role: entry.message.role as string, text: messageText(entry.message.content) }))
+      .filter((message) => message.text);
+    const first = messages.find((message) => message.role === "user");
+    const replies = messages.filter((message) => message.role === "assistant").slice(-RECENT_REPLIES);
+    return [first, ...replies]
+      .filter(Boolean)
+      .map((message) => `${message!.role}: ${message!.text.slice(0, CONTEXT_CHARS)}`)
+      .join("\n\n");
+  }
+
+  /** Ends every question's agent, so none outlives the session that started it. */
+  private stopAgents(): void {
+    for (const agent of this.agents.values()) agent.stop();
+    this.agents.clear();
+    this.thinking.clear();
+  }
+
+  /** Restores the board from the session's branch, and shows the open count. */
+  private restore(ctx: ExtensionContext): void {
+    this.ctx = ctx;
+    this.store = new QuestionStore(join(getAgentDir(), "questions"), ctx.cwd);
+    const stored = ctx.sessionManager
+      .getBranch()
+      .filter((entry: any) => entry.type === "custom" && entry.customType === ENTRY_TYPE)
+      .at(-1) as
+      | {
+          data?: {
+            questions?: Question[];
+            hideAnswered?: boolean;
+          };
+        }
+      | undefined;
+    this.board = new QuestionBoard(stored?.data?.questions ?? []);
+    this.hideAnswered = stored?.data?.hideAnswered ?? false;
+    this.active = undefined;
+    this.panelTui = undefined;
+    this.refresh();
+  }
+
+  /** Stores the board in the session and redraws the status line and the window. */
+  private save(): void {
+    this.pi.appendEntry(ENTRY_TYPE, { questions: this.board.snapshot(), ...this.viewState() });
+    this.store?.save(this.record());
+    this.refresh();
+  }
+
+  /** Describes this session's questions as the file the store keeps. */
+  private record(): QuestionRecord {
+    const sessionManager = this.requireContext().sessionManager;
+    return {
+      sessionId: sessionManager.getSessionId(),
+      sessionFile: sessionManager.getSessionFile(),
+      sessionName: sessionManager.getSessionName(),
+      cwd: sessionManager.getCwd(),
+      updatedAt: new Date().toISOString(),
+      questions: this.board.snapshot(),
+      ...this.viewState(),
+    };
+  }
+
+  /** The view state a session keeps: whether answered questions are hidden. */
+  private viewState(): { hideAnswered: boolean } {
+    return { hideAnswered: this.hideAnswered };
+  }
+
+  /**
+   * Takes up a stored question set: `resume` continues its questions in this session, `context` adds them to this
+   * session's context. With no ID, the user picks the set and what to do from lists.
+   */
+  private async takeUp(args: string, ctx: ExtensionCommandContext): Promise<void> {
+    this.ctx = ctx;
+    const [action, id] = args.trim().split(/\s+/).filter(Boolean);
+    try {
+      const record = id ? this.requireStore().load(id) : await this.pickRecord(ctx);
+      // The user closed the list.
+      if (!record) return;
+      const chosen = action ?? (await ctx.ui.select(`Questions of ${record.sessionId}`, ["resume", "context"]));
+      if (chosen === "resume") return this.resume(record, ctx);
+      if (chosen === "context") return this.addContext(record, ctx);
+      // A word that is neither action would silently do nothing.
+      if (chosen) ctx.ui.notify(`usage: /questions [resume|context] [session id]`, "error");
+    } catch (error) {
+      ctx.ui.notify((error as Error).message, "error");
+    }
+  }
+
+  /** Lets the user pick one of the project's other question sets. */
+  private async pickRecord(ctx: ExtensionCommandContext): Promise<QuestionRecord | undefined> {
+    const own = ctx.sessionManager.getSessionId();
+    const records = this.requireStore()
+      .list()
+      .filter((record) => record.sessionId !== own);
+    // With nothing stored there is nothing to pick.
+    if (records.length === 0)
+      return void ctx.ui.notify("No other session in this project has asked questions.", "info");
+    const labels = records.map((record) => {
+      const open = record.questions.filter((question) => question.status === "open").length;
+      return `${record.sessionId.slice(0, 8)} · ${record.sessionName ?? "unnamed"} · ${record.questions.length} questions, ${open} open · ${record.updatedAt}`;
+    });
+    const picked = await ctx.ui.select("Question sets in this project", labels);
+    return picked === undefined ? undefined : records[labels.indexOf(picked)];
+  }
+
+  /** Continues a stored set's questions here; their final answers then come to this session. */
+  private resume(record: QuestionRecord, ctx: ExtensionCommandContext): void {
+    // Two sets would collide on their codes, so a session with its own questions takes another set as context only.
+    if (this.board.tree().length > 0)
+      throw new Error("This session has questions of its own; use /questions context to read another set");
+    this.board = new QuestionBoard(record.questions);
+    this.hideAnswered = record.hideAnswered ?? false;
+    this.save();
+    ctx.ui.notify(`Resumed ${record.questions.length} questions from ${record.sessionId}`, "info");
+  }
+
+  /** Adds a stored set's questions and answers to this session's context, without starting a turn. */
+  private addContext(record: QuestionRecord, ctx: ExtensionCommandContext): void {
+    this.pi.sendMessage(
+      { customType: "questions-context", content: describeRecord(record), display: true },
+      { triggerTurn: false },
+    );
+    ctx.ui.notify(`Added ${record.questions.length} questions from ${record.sessionId} as context`, "info");
+  }
+
+  /** Returns the store, which the session start sets up. */
+  private requireStore(): QuestionStore {
+    // A command runs only after session_start, which creates the store, so a missing one is a wiring bug.
+    if (!this.store) throw new Error("questions: no store yet");
+    return this.store;
+  }
+
+  /**
+   * Draws the status line above the editor, or removes it while the board is empty, and brings an open window up to
+   * date. The widget is registered once and then only redrawn, as the todo list does: registering it again remounts
+   * pi's widget row.
+   */
+  private refresh(): void {
+    if (this.window.isOpen) this.window.update(this.page());
+    const isEmpty = this.board.tree().length === 0;
+    if (isEmpty) return this.removeStatus();
+    if (this.panelTui) return this.panelTui.requestRender();
+    this.ctx?.ui.setWidget(WIDGET_KEY, (tui, theme) => {
+      this.panelTui = tui;
+      return {
+        render: () => [statusLine(this.board, this.windowState(), this.ctx?.ui.theme ?? theme)],
+        invalidate: () => {},
+        handleMouse: (event: TuiMouseEvent) => this.click(event),
+      };
+    });
+  }
+
+  /** Takes the status line away while there is nothing to show. */
+  private removeStatus(): void {
+    if (!this.panelTui) return;
+    this.ctx?.ui.setWidget(WIDGET_KEY, undefined);
+    this.panelTui = undefined;
+  }
+
+  /** Describes the board and the view as the window draws them. */
+  private page() {
+    return pageState(this.board, {
+      active: this.active,
+      thinking: this.thinking,
+      hideAnswered: this.hideAnswered,
+      error: this.error,
+    });
+  }
+
+  /** Says whether the window is open, closed, or cannot open without the native binary. */
+  private windowState(): WindowState {
+    if (!QuestionWindow.isAvailable()) return { missing: QuestionWindow.buildHint() };
+    return this.window.isOpen ? "open" : "closed";
+  }
+
+  /** Opens the window, or brings it up to date; without the native binary, says how to build it. */
+  private openWindow(): void {
+    // A missing binary has a fix the user can run, so the status line and a notice name it.
+    if (!QuestionWindow.isAvailable())
+      return void this.ctx?.ui.notify(`No questions window: ${QuestionWindow.buildHint()}`, "warning");
+    this.window.show(this.page());
+    this.refresh();
+  }
+
+  /** Opens the window on a left click on the status line; every other mouse event stays with pi. */
+  private click(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    // A drag, a wheel or a modified click keeps its meaning in pi's transcript.
+    if (event.type !== "click" || event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
+    this.openWindow();
+    return { handled: true };
+  }
+
+  /** Carries out what the user did in the window, and shows a refusal there and in pi. */
+  private act(message: PageMessage): void {
+    this.error = undefined;
+    try {
+      this.perform(message);
+    } catch (error) {
+      this.error = (error as Error).message;
+      this.ctx?.ui.notify(this.error, "error");
+    }
+    this.refresh();
+  }
+
+  /** Opens a question, hides answered questions, undoes, answers or discusses, as the window's message says. */
+  private perform(message: PageMessage): void {
+    if (message.action === "open") return this.address(message.code, "");
+    if (message.action === "hideAnswered") return this.setHideAnswered(message.hide);
+    if (message.action === "undo") return this.undo(message.code);
+    if (message.action === "chat") return this.address(message.code, message.text);
+    this.board.requireAnswerable(message.code);
+    if (message.own !== undefined)
+      return this.finalize(message.code, this.ownAnswer("= " + message.own), message.notes);
+    this.finalize(message.code, this.board.choiceAnswer(message.code, message.options ?? []), message.notes);
+  }
+
+  /**
+   * Takes back the user's answer: the question and the answered questions that wait for it open again, and the
+   * session hears what was undone, to find and correct the answers, questions and work that depended on it.
+   */
+  private undo(code: string): void {
+    const question = this.board.get(code);
+    const undone = question.answer + (question.notes ? ` - ${question.notes}` : "");
+    const dependents = this.board.dependentsOf(code);
+    this.board.withdraw(code);
+    this.reopenDependents(code, dependents);
+    this.save();
+    this.tellUndone(question, undone, dependents);
+  }
+
+  /** Reopens the answered questions that waited for a question that is open again. */
+  private reopenDependents(code: string, dependents: string[]): void {
+    // An answer given while this one stood may no longer hold, so the questions that waited for it open again too.
+    for (const dependent of dependents) this.board.reopen(dependent, `waits for ${code}, which was reopened`);
+  }
+
+  /** Wakes the session with an undone answer, to correct what was built on it. */
+  private tellUndone(question: Question, undone: string, dependents: string[]): void {
+    this.wake("question-undone", [
+      `The user undid their answer to ${question.code} (${question.question}); it was: ${undone}. ${question.code} is open again.`,
+      ...(dependents.length ? [`${dependents.join(", ")} waited for it and are open again too.`] : []),
+      "Find every other answer, question and piece of work that relied on it. Reopen with reopen_question each answer that no longer holds, saying why; ask a new question where one is now needed; and correct any work built on the undone answer.",
+    ]);
+  }
+
+  /** Wakes the asking session with a message about its questions, which it acts on in its next turn. */
+  private wake(customType: string, lines: string[]): void {
+    this.pi.sendMessage(
+      { customType, display: true, content: lines.join("\n") },
+      { deliverAs: "steer", triggerTurn: true },
+    );
+  }
+
+  /** Hides or shows answered questions, and every section whose questions are all answered. */
+  private setHideAnswered(hide: boolean): void {
+    this.hideAnswered = hide;
+    this.save();
+  }
+
+  /** Returns the latest context, which every handler sets before the window can send. */
+  private requireContext(): ExtensionContext {
+    // Input reaches `send` only through a handler that set the context, so a missing one is a wiring bug.
+    if (!this.ctx) throw new Error("questions: no session context yet");
+    return this.ctx;
+  }
+}
+
+/** Reads the text of a message's content, a string or a list of blocks. */
+function messageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((block) => block?.type === "text")
+    .map((block) => block.text ?? "")
+    .join("");
+}

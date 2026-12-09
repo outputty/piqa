@@ -1,0 +1,784 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { QuestionBoard } from "../extensions/board.ts";
+import { QuestionAgent } from "../extensions/agent.ts";
+import { statusLine } from "../extensions/panel.ts";
+import { pageState, renderMarkdown } from "../extensions/page.ts";
+import { open } from "glimpseui";
+import { pageHtml } from "../extensions/window.ts";
+import { QuestionStore } from "../extensions/store.ts";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const EXTENSION = join(ROOT, "extensions/index.ts");
+// The end-to-end cases run real pi on Haiku through the Claude bridge, as installed by `pi install npm:@outputty/pi`.
+const BRIDGE = join(homedir(), ".pi/agent/npm/node_modules/pi-claude-bridge");
+const MODEL = "claude-bridge/claude-haiku-5-5";
+const started = [];
+// A failed assertion leaves its pi running; ending every child here keeps one failure from hanging the whole run.
+after(() => started.forEach((child) => child.kill()));
+
+/**
+ * Makes an agent folder that holds only the Claude bridge's login entry and loads only the bridge, so a test's question
+ * files and question agents never touch the user's own `~/.pi/agent`.
+ */
+function sandboxAgentDir() {
+  const dir = mkdtempSync(join(tmpdir(), "questions-agent-"));
+  const auth = JSON.parse(readFileSync(join(homedir(), ".pi/agent/auth.json"), "utf8"));
+  writeFileSync(join(dir, "auth.json"), JSON.stringify({ "claude-bridge": auth["claude-bridge"] }), { mode: 0o600 });
+  writeFileSync(join(dir, "settings.json"), JSON.stringify({ extensions: [BRIDGE] }));
+  return dir;
+}
+
+/** Starts pi in RPC mode with only the bridge and the questions extension, and records every protocol record. */
+function startPi({ cwd = mkdtempSync(join(tmpdir(), "questions-")), agentDir = sandboxAgentDir() } = {}) {
+  const child = spawn(
+    "pi",
+    ["--mode", "rpc", "--no-session", "--no-extensions", "-e", BRIDGE, "-e", EXTENSION, "--model", MODEL],
+    {
+      cwd,
+      env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, OUTPUTTY_QUESTIONS_WINDOW: "hidden" },
+      stdio: ["pipe", "pipe", "ignore"],
+    },
+  );
+  started.push(child);
+  const records = [];
+  const waiting = [];
+  let buffer = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk;
+    let end;
+    while ((end = buffer.indexOf("\n")) >= 0) {
+      const record = JSON.parse(buffer.slice(0, end));
+      buffer = buffer.slice(end + 1);
+      records.push(record);
+      for (const wait of [...waiting])
+        if (wait.match(record)) waiting.splice(waiting.indexOf(wait), 1) && wait.resolve(record);
+    }
+  });
+  return {
+    cwd,
+    agentDir,
+    records,
+    prompt: (message) => child.stdin.write(JSON.stringify({ type: "prompt", message }) + "\n"),
+    next: (match) => new Promise((resolve) => waiting.push({ match, resolve })),
+    stop: () => child.stdin.end(),
+    /** Polls the stored board until a question's thread has a message that matches. */
+    async waitForThread(code, match) {
+      for (let attempt = 0; attempt < 90; attempt++) {
+        const id = "entries-" + attempt;
+        const response = new Promise((resolve) => waiting.push({ match: (record) => record.id === id, resolve }));
+        child.stdin.write(JSON.stringify({ id, type: "get_entries" }) + "\n");
+        const { data } = await response;
+        const board = data.entries
+          .filter((entry) => entry.type === "custom" && entry.customType === "questions")
+          .at(-1);
+        const thread = board?.data.questions.find((question) => question.code === code)?.thread ?? [];
+        if (thread.some(match)) return thread;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+      throw new Error(`no matching message in ${code}'s thread`);
+    },
+  };
+}
+
+const settled = (record) => record.type === "agent_settled";
+const toolEnd = (name) => (record) => record.type === "tool_execution_end" && record.toolName === name;
+const textOf = (result) => (result?.content ?? []).map((block) => block.text ?? "").join("");
+
+describe("the question board", () => {
+  test("follow-ups hang under the question they follow, and the tree lists each parent before its children", () => {
+    const board = new QuestionBoard();
+    board.ask({ question: "Where does the rebuild run?" });
+    board.ask({ question: "Which name?" });
+    board.ask({ question: "When does the backup run?", parent: "Q1" });
+    board.ask({ question: "On the files engine?", parent: "Q1a" });
+
+    const rows = board.tree().map((row) => `${"  ".repeat(row.depth)}${row.question.code}`);
+
+    assert.deepEqual(rows, ["Q1", "  Q1a", "    Q1aa", "Q2"]);
+  });
+
+  test("a final answer closes a question once, reopening takes it back, and the board survives a snapshot", () => {
+    const board = new QuestionBoard();
+    board.ask({ question: "Which format?", blocking: true });
+    board.finalize("Q1", "CSV");
+
+    assert.throws(() => board.finalize("Q1", "Parquet"), /Q1 is already answered: CSV/);
+    board.reopen("Q1", "principles.md asks for typed columns");
+    const restored = new QuestionBoard(board.snapshot());
+
+    assert.equal(restored.get("Q1").status, "open");
+    assert.deepEqual(restored.countOpen(), { open: 1, blocking: 1 });
+    assert.equal(restored.get("Q1").thread.at(-1).text, "reopened: principles.md asks for typed columns");
+    assert.throws(() => restored.ask({ question: "x", parent: "Q9" }), /no question Q9; the board holds Q1/);
+  });
+});
+
+const plain = { fg: (_color, text) => text, bold: (text) => text };
+const view = (overrides = {}) => ({ thinking: new Set(), hideAnswered: false, ...overrides });
+
+test("the Questions tab groups questions by section in the order asked, and a question's tab carries its options, details and whole history", () => {
+  const board = new QuestionBoard();
+  board.ask({
+    question: "Which export format?",
+    section: "Export",
+    options: [{ label: "CSV", detail: "opens in Excel", context: "Writes `a,b` rows." }, { label: "Parquet" }],
+  });
+  board.ask({ question: "Keep column types?", parent: "Q1", section: "Ignored" });
+  board.ask({ question: "Who can export?", section: "Permissions", blocking: true });
+  board.ask({ question: "Which delimiter?", section: "Export" });
+  board.ask({ question: "Anything else?" });
+  board.addMessage("Q1", { from: "user", text: "and dates?" });
+  board.addMessage("Q1", { from: "agent", text: "Dates stay ISO strings." });
+  board.addMessage("Q1", { from: "user", text: "and times?" });
+  board.addMessage("Q1", { from: "agent", text: "Times too." });
+
+  const state = pageState(board, view({ active: "Q1", thinking: new Set(["Q2"]) }));
+
+  assert.deepEqual(
+    state.sections.map((section) => [
+      section.name,
+      section.rows.map((row) => [row.code, row.depth, row.badge, row.rounds, row.thinking]),
+    ]),
+    [
+      [
+        "Export",
+        [
+          ["Q1", 0, "open", 2, false],
+          ["Q1a", 1, "open", 0, false],
+          ["Q3", 0, "open", 0, false],
+        ],
+      ],
+      ["Permissions", [["Q2", 0, "BLOCKING", 0, true]]],
+      ["General", [["Q4", 0, "open", 0, false]]],
+    ],
+  );
+  assert.deepEqual([state.open, state.blocking, state.active], [5, 1, "Q1"]);
+  const tab = state.page;
+  assert.equal(tab.questionHtml, "Which export format?");
+  assert.deepEqual(
+    tab.options.map((option) => [option.letter, option.label, option.detail, option.detailsHtml]),
+    [
+      ["A", "CSV", "opens in Excel", "<p>Writes <code>a,b</code> rows.</p>\n"],
+      ["B", "Parquet", undefined, undefined],
+    ],
+  );
+  assert.deepEqual(
+    tab.history.map((entry) => [entry.from, entry.title, entry.html]),
+    [
+      ["user", "You", "<p>and dates?</p>\n"],
+      ["agent", "Agent", "<p>Dates stay ISO strings.</p>\n"],
+      ["user", "You", "<p>and times?</p>\n"],
+      ["agent", "Agent", "<p>Times too.</p>\n"],
+    ],
+  );
+});
+
+test("undoing an answer opens the question again, and its history names each answer, undo and reopening", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which export format?", options: [{ label: "CSV" }, { label: "Parquet" }] });
+  board.ask({ question: "Ready to file?", waitsFor: ["Q1"] });
+  board.finalize("Q1", "b", "keep the old CSV too");
+  board.finalize("Q2", "yes");
+  assert.deepEqual(board.dependentsOf("Q1"), ["Q2"]);
+
+  board.withdraw("Q1");
+  board.reopen("Q2", "waits for Q1, which was reopened");
+
+  assert.deepEqual(
+    [board.get("Q1").status, board.get("Q1").answer, board.get("Q2").status],
+    ["open", undefined, "open"],
+  );
+  assert.throws(() => board.withdraw("Q1"), /Q1 has no answer to undo/);
+  const history = ["Q1", "Q2"].map((code) =>
+    pageState(board, view({ active: code })).page.history.map((entry) => [entry.title, entry.html]),
+  );
+  assert.deepEqual(history, [
+    [
+      ["You answered", "<p>B. Parquet - keep the old CSV too</p>\n"],
+      ["You undid", "<p>B. Parquet - keep the old CSV too</p>\n"],
+    ],
+    [
+      ["You answered", "<p>yes</p>\n"],
+      ["Session reopened", "<p>waits for Q1, which was reopened</p>\n"],
+    ],
+  ]);
+});
+
+test("several options can be picked when the question allows it, options in an exclusive group cannot be picked together, and the agent's revision rewrites an open question", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which format?", options: [{ label: "CSV" }, { label: "Parquet" }] });
+  board.ask({
+    question: "Which outputs?",
+    options: [{ label: "CSV" }, { label: "Parquet" }, { label: "JSON" }],
+    multiple: true,
+    exclusive: [["A", "B"]],
+  });
+
+  assert.throws(() => board.choiceAnswer("Q1", [0, 1]), /Q1 takes one option/);
+  assert.throws(() => board.choiceAnswer("Q2", [0, 1]), /A and B exclude each other/);
+  assert.throws(() => board.choiceAnswer("Q2", []), /pick an option of Q2 first/);
+  assert.equal(board.choiceAnswer("Q2", [0, 2]), "A. CSV; C. JSON");
+  assert.throws(
+    () => board.ask({ question: "x", options: [{ label: "A" }], exclusive: [["A", "C"]] }),
+    /exclusive names option C, but the options are A/,
+  );
+
+  board.revise("Q1", { question: "Which export file format?", options: [{ label: "CSV" }, { label: "JSON lines" }] });
+  assert.deepEqual(
+    [board.get("Q1").question, board.get("Q1").options.map((option) => option.label), board.get("Q1").thread.at(-1)],
+    ["Which export file format?", ["CSV", "JSON lines"], { from: "agent", text: "revised: the question, options" }],
+  );
+  assert.equal(pageState(board, view({ active: "Q1" })).page.history.at(-1).title, "Agent revised");
+  board.finalize("Q1", board.choiceAnswer("Q1", [1]));
+  assert.equal(board.get("Q1").answer, "B. JSON lines");
+  assert.throws(() => board.revise("Q1", { question: "x" }), /Q1 is answered; undo the answer before revising it/);
+});
+
+test("hiding answered questions hides a section whose questions are all answered, and keeps an answered parent above an open follow-up", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which export format?", section: "Export" });
+  board.ask({ question: "Keep column types?", parent: "Q1" });
+  board.ask({ question: "Who can export?", section: "Permissions" });
+  board.finalize("Q1", "CSV");
+  board.finalize("Q2", "admins only");
+
+  const shown = pageState(board, view());
+  const hidden = pageState(board, view({ hideAnswered: true }));
+
+  assert.deepEqual(
+    shown.sections.map((section) => [section.name, section.rows.map((row) => row.code)]),
+    [
+      ["Export", ["Q1", "Q1a"]],
+      ["Permissions", ["Q2"]],
+    ],
+  );
+  assert.deepEqual(
+    hidden.sections.map((section) => [section.name, section.rows.map((row) => [row.code, row.isContext])]),
+    [
+      [
+        "Export",
+        [
+          ["Q1", true],
+          ["Q1a", false],
+        ],
+      ],
+    ],
+  );
+  assert.equal(hidden.hideAnswered, true);
+});
+
+test("markdown in a question renders its code blocks highlighted, and raw HTML, images and script links in it stay inert", () => {
+  assert.equal(
+    renderMarkdown("```ts\nconst row = 1;\n```"),
+    '<pre><code class="hljs"><span class="hljs-keyword">const</span> row = <span class="hljs-number">1</span>;</code></pre>',
+  );
+  assert.equal(
+    renderMarkdown('<img src=x onerror="glimpse.send({action:1})">'),
+    "&#60;img src=x onerror=&#34;glimpse.send({action:1})&#34;&#62;",
+  );
+  assert.equal(
+    renderMarkdown("[run](javascript:alert(1)) [docs](https://pi.dev)"),
+    '<p>run <a href="https://pi.dev">docs</a></p>\n',
+  );
+  assert.equal(renderMarkdown("![tracker](https://example.com/x.png)"), "<p>tracker</p>\n");
+});
+
+test("the status line counts the questions and says how to open the window, or how to build it", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which export format?" });
+  board.ask({ question: "Who can export?", blocking: true });
+
+  assert.equal(
+    statusLine(board, "closed", plain),
+    "● Questions (2 open, 1 blocking) · click to open the window · @Q1 … asks its agent · @Q1 B notes or @Q1 = … answers",
+  );
+  assert.match(statusLine(board, "open", plain), /· window open ·/);
+  assert.match(
+    statusLine(board, { missing: "Run 'npm run build:macos'" }, plain),
+    /no questions window: Run 'npm run build:macos'/,
+  );
+});
+
+test("the window page opens a question from the sidebar, marks what a waiting question waits for, and its Ask box answers with a chosen option, in your own words after =, or asks the agent", async (t) => {
+  const html = pageHtml();
+  const board = new QuestionBoard();
+  board.ask({ question: "Which export format?", options: [{ label: "CSV" }, { label: "Parquet" }], section: "Export" });
+  board.ask({ question: "Ready to file?", waitsFor: ["Q1"], section: "Process" });
+  // Hidden, so the real WebView runs the page without a window on the screen.
+  const win = open(html, { hidden: true, width: 800, height: 600 });
+  // A failed step must still close the window, or its process keeps the test run alive.
+  t.after(() => win.close());
+  await new Promise((resolve) => win.on("ready", resolve));
+  const nextMessage = () => new Promise((resolve) => win.once("message", resolve));
+  const page = (overrides) => `render(${JSON.stringify(pageState(board, view(overrides)))})`;
+  // A page that throws never answers, so each step fails after a few seconds instead of hanging the run.
+  // Preact redraws on the next tick after a click, so a step awaits tick() before it reads the page.
+  const run = async (js) => {
+    const message = nextMessage();
+    win.send(
+      `(async () => { const tick = () => new Promise((resolve) => setTimeout(resolve, 20)); ${js} })().catch((error) => glimpse.send({ error: String(error) }))`,
+    );
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`no answer to: ${js.slice(0, 80)}`)), 5000),
+    );
+    return Promise.race([message, timeout]);
+  };
+
+  win.send(page());
+  const list = await run(
+    `glimpse.send({ sections: [...document.querySelectorAll(".sidebar .section")].map((h) => h.textContent), rows: [...document.querySelectorAll(".row")].map((row) => row.dataset.status) })`,
+  );
+  const opened = await run(`document.querySelector('.row[data-code="Q1"]').click()`);
+  const blocked = await run(`document.querySelector('.row[data-code="Q2"]').click(); glimpse.send({ none: true })`);
+  const filter = await run(`document.getElementById("hide-answered").click()`);
+  win.send(page({ active: "Q1" }));
+  win.send(
+    `const ask = document.querySelector(".bottom textarea"); ask.value = "keep the old CSV too"; ask.dispatchEvent(new Event("input"));`,
+  );
+  win.send(page({ active: "Q1" }));
+  const drawn = await run(
+    `glimpse.send({ ask: document.querySelector(".bottom textarea").value, options: [...document.querySelectorAll(".option h3")].map((heading) => heading.textContent), other: document.body.textContent.includes("Other"), buttons: [...document.querySelectorAll("button")].map((button) => button.textContent).filter((text) => /ask|answer/i.test(text)) })`,
+  );
+  const hovered = await run(`{
+    document.querySelector('.sidebar .row[data-code="Q2"]').dispatchEvent(new MouseEvent("mouseenter"));
+    await tick();
+    const marked = [...document.querySelectorAll(".row.awaited")].map((row) => row.dataset.code);
+    document.querySelector('.sidebar .row[data-code="Q2"]').dispatchEvent(new MouseEvent("mouseleave"));
+    await tick();
+    glimpse.send({ marked, after: document.querySelectorAll(".row.awaited").length });
+  }`);
+  const answer = await run(
+    `document.querySelector('[data-option="1"] h3').click(); document.querySelector(".bottom textarea").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }))`,
+  );
+  const own = await run(
+    `const box = document.querySelector(".bottom textarea"); box.value = "= JSON lines"; box.dispatchEvent(new Event("input")); box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }))`,
+  );
+  const chat = await run(
+    `const line = document.querySelector(".bottom textarea"); line.value = "and dates?"; line.dispatchEvent(new Event("input")); line.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }))`,
+  );
+  board.finalize("Q1", "a");
+  board.addMessage("Q1", { from: "agent", text: "CSV it is." });
+  win.send(page({ active: "Q1" }));
+  const undo = await run(`document.querySelector('[data-undo="Q1"]').click()`);
+  const folded = await run(
+    `document.querySelector('[data-entry="0"] .entry-head').click(); await tick(); glimpse.send({ entries: [...document.querySelectorAll(".entry")].map((entry) => [entry.classList.contains("collapsed"), entry.textContent]) })`,
+  );
+  const resized = await run(`{
+    const split = document.querySelector(".splitter");
+    const ask = document.querySelector(".bottom textarea");
+    const before = ask.offsetHeight;
+    split.dispatchEvent(new MouseEvent("mousedown", { clientY: 500, bubbles: true }));
+    document.dispatchEvent(new MouseEvent("mousemove", { clientY: 400 }));
+    document.dispatchEvent(new MouseEvent("mouseup", {}));
+    await tick();
+    const dragged = ask.offsetHeight;
+    split.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await tick();
+    glimpse.send({ grew: dragged - before, shrunk: ask.offsetHeight, header: document.querySelector("header") === null });
+  }`);
+  win.close();
+
+  assert.deepEqual(list, { sections: ["Export", "Process"], rows: ["open", "waits"] });
+  assert.deepEqual(opened, { action: "open", code: "Q1" });
+  assert.deepEqual(blocked, { none: true });
+  assert.deepEqual(filter, { action: "hideAnswered", hide: true });
+  assert.deepEqual(drawn, {
+    ask: "keep the old CSV too",
+    options: ["A. CSV", "B. Parquet"],
+    other: false,
+    buttons: [],
+  });
+  assert.deepEqual(hovered, { marked: ["Q1"], after: 0 });
+  assert.deepEqual(answer, { action: "answer", code: "Q1", options: [1], notes: "keep the old CSV too" });
+  assert.deepEqual(own, { action: "answer", code: "Q1", own: "JSON lines" });
+  assert.deepEqual(chat, { action: "chat", code: "Q1", text: "and dates?" });
+  assert.deepEqual(undo, { action: "undo", code: "Q1" });
+  assert.deepEqual(folded, {
+    entries: [
+      [true, "▸You answered"],
+      [false, "▾AgentCSV it is.\n"],
+    ],
+  });
+  assert.deepEqual(resized, { grew: 100, shrunk: 38, header: true });
+});
+
+test("the window page lays a question out as a report, its lead and example with no heading, each option as a subsection and then the discussion, and keeps an excluded option from being picked", async (t) => {
+  const html = pageHtml();
+  const board = new QuestionBoard();
+  board.ask({
+    question: "Which **outputs**?",
+    description: "The reports page exports what the table shows.",
+    example: "```ts\nexport(rows)\n```",
+    options: [{ label: "CSV" }, { label: "Parquet" }, { label: "JSON" }],
+    multiple: true,
+    exclusive: [["A", "B"]],
+  });
+  board.addMessage("Q1", { from: "user", text: "why not both?" });
+  const win = open(html, { hidden: true, width: 800, height: 600 });
+  // A failed step must still close the window, or its process keeps the test run alive.
+  t.after(() => win.close());
+  await new Promise((resolve) => win.on("ready", resolve));
+  const nextMessage = () => new Promise((resolve) => win.once("message", resolve));
+  // Preact redraws on the next tick after a click, so a step awaits tick() before it reads the page.
+  const run = async (js) => {
+    const message = nextMessage();
+    win.send(
+      `(async () => { const tick = () => new Promise((resolve) => setTimeout(resolve, 20)); ${js} })().catch((error) => glimpse.send({ error: String(error) }))`,
+    );
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`no answer to: ${js.slice(0, 80)}`)), 5000),
+    );
+    return Promise.race([message, timeout]);
+  };
+
+  win.send(`render(${JSON.stringify(pageState(board, view({ active: "Q1" })))})`);
+  const layout = await run(
+    `glimpse.send({ title: document.querySelector(".question").innerHTML, lead: document.querySelector(".lead").textContent, parts: [...document.querySelectorAll("h2.part")].map((part) => part.textContent), rule: document.querySelector(".rule").textContent, highlighted: document.querySelector(".md .hljs") !== null })`,
+  );
+  const excluded = await run(`{
+    document.querySelector('[data-pick="0"]').click();
+    await tick();
+    document.querySelector('[data-option="1"]').click();
+    await tick();
+    glimpse.send({ card: document.querySelector('[data-option="1"]').classList.contains("excluded"), pick: document.querySelector('[data-pick="1"]').disabled });
+  }`);
+  const answer = await run(`{
+    document.querySelector('[data-option="2"]').click();
+    document.querySelector(".bottom textarea").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+  }`);
+
+  assert.deepEqual(layout, {
+    title: "Which <strong>outputs</strong>?",
+    lead: "The reports page exports what the table shows.\n",
+    parts: ["Options", "Discussion"],
+    rule: "Pick any options; A and B exclude each other, then press Enter in the box below.",
+    highlighted: true,
+  });
+  assert.deepEqual(excluded, { card: true, pick: true });
+  assert.deepEqual(answer, { action: "answer", code: "Q1", options: [0, 2] });
+});
+
+test("a question page leads back to its top question with breadcrumbs, lists its follow-ups below the decision, and the sidebar folds a question's follow-ups", async (t) => {
+  const html = pageHtml();
+  const board = new QuestionBoard();
+  board.ask({ question: "Which export format?", section: "Export" });
+  board.ask({ question: "Keep column types?", parent: "Q1" });
+  board.ask({ question: "Which date format?", parent: "Q1a" });
+  board.ask({ question: "Who can export?", section: "Permissions" });
+  const win = open(html, { hidden: true, width: 900, height: 600 });
+  // A failed step must still close the window, or its process keeps the test run alive.
+  t.after(() => win.close());
+  await new Promise((resolve) => win.on("ready", resolve));
+  const nextMessage = () => new Promise((resolve) => win.once("message", resolve));
+  // Preact redraws on the next tick after a click, so a step awaits tick() before it reads the page.
+  const run = async (js) => {
+    const message = nextMessage();
+    win.send(
+      `(async () => { const tick = () => new Promise((resolve) => setTimeout(resolve, 20)); ${js} })().catch((error) => glimpse.send({ error: String(error) }))`,
+    );
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`no answer to: ${js.slice(0, 80)}`)), 5000),
+    );
+    return Promise.race([message, timeout]);
+  };
+
+  win.send(`render(${JSON.stringify(pageState(board, view({ active: "Q1a" })))})`);
+  const page = await run(`glimpse.send({
+    crumbs: document.querySelector(".breadcrumbs").textContent,
+    parts: [...document.querySelectorAll("h2.part")].map((part) => part.textContent),
+    followUps: [...document.querySelectorAll(".scroll .row")].map((row) => row.dataset.code),
+    selected: document.querySelector(".sidebar .row.selected").dataset.code,
+  })`);
+  const crumb = await run(`document.querySelector('[data-crumb="Q1"]').click()`);
+  const folded = await run(`{
+    document.querySelector('.sidebar .row[data-code="Q1"] .caret').click();
+    await tick();
+    glimpse.send({ rows: [...document.querySelectorAll(".sidebar .row")].map((row) => row.dataset.code) });
+  }`);
+
+  assert.deepEqual(page, {
+    crumbs: "Export/Q1 Which export format?/Q1a",
+    parts: ["Options", "Discussion", "Follow-ups"],
+    followUps: ["Q1aa"],
+    selected: "Q1a",
+  });
+  assert.deepEqual(crumb, { action: "open", code: "Q1" });
+  assert.deepEqual(folded, { rows: ["Q1", "Q2"] });
+});
+
+test("resting the pointer on a waiting question marks only the questions it still waits for, and drops one the moment it is answered", async (t) => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which export format?", section: "Export" });
+  board.ask({ question: "Who can export?", section: "Export" });
+  board.ask({ question: "Ready to file?", section: "Process", waitsFor: "all" });
+  board.finalize("Q1", "CSV");
+  const win = open(pageHtml(), { hidden: true, width: 900, height: 600 });
+  // A failed step must still close the window, or its process keeps the test run alive.
+  t.after(() => win.close());
+  await new Promise((resolve) => win.on("ready", resolve));
+  const nextMessage = () => new Promise((resolve) => win.once("message", resolve));
+  // A page that throws never answers, so each step fails after a few seconds instead of hanging the run.
+  const run = async (js) => {
+    const message = nextMessage();
+    win.send(
+      `(async () => { const tick = () => new Promise((resolve) => setTimeout(resolve, 20)); ${js} })().catch((error) => glimpse.send({ error: String(error) }))`,
+    );
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`no answer to: ${js.slice(0, 80)}`)), 5000),
+    );
+    return Promise.race([message, timeout]);
+  };
+  const render = () => win.send(`render(${JSON.stringify(pageState(board, view()))})`);
+  const marked = `await tick(); glimpse.send({ marked: [...document.querySelectorAll(".row.awaited")].map((row) => row.dataset.code) });`;
+
+  render();
+  const before = await run(
+    `document.querySelector('.row[data-code="Q3"]').dispatchEvent(new MouseEvent("mouseenter")); ${marked}`,
+  );
+  board.finalize("Q2", "admins only");
+  render();
+  const after = await run(marked);
+
+  assert.deepEqual(before, { marked: ["Q2"] });
+  assert.deepEqual(after, { marked: [] });
+});
+
+test("a follow-up goes at most two levels below a top question", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Where does the rebuild run?" });
+  board.ask({ question: "When does the backup run?", parent: "Q1" });
+  board.ask({ question: "On the files engine?", parent: "Q1a" });
+
+  assert.throws(
+    () => board.ask({ question: "Which file?", parent: "Q1aa" }),
+    /Q1aa is already 2 levels below the top; ask a follow-up of its parent, or a new top question/,
+  );
+});
+
+test("a question that waits for others cannot be answered or opened until they are, shows as waiting, and reopens with them", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which export format?" });
+  board.ask({ question: "Keep column types?", parent: "Q1" });
+  board.ask({ question: "Who can export?" });
+  board.ask({ question: "Ready to file the ticket?", options: [{ label: "Yes" }], waitsFor: ["Q1"] });
+  board.ask({ question: "Anything else?", waitsFor: "all" });
+
+  assert.deepEqual(board.waitingOn("Q3"), ["Q1", "Q1a"]);
+  assert.deepEqual(board.waitingOn("Q4"), ["Q1", "Q1a", "Q2", "Q3"]);
+  assert.throws(() => board.finalize("Q3", "a"), /Q3 waits for Q1, Q1a: answer those first/);
+  assert.throws(() => board.requireAnswerable("Q3"), /Q3 waits for Q1, Q1a: answer those first/);
+  const row = pageState(board, view())
+    .sections.flatMap((section) => section.rows)
+    .find((row) => row.code === "Q3");
+  assert.deepEqual([row.status, row.badge], ["waits", "waits for Q1, Q1a"]);
+
+  board.finalize("Q1", "CSV");
+  board.finalize("Q1a", "yes");
+  board.finalize("Q3", "a");
+  assert.equal(board.get("Q3").answer, "A. Yes");
+  assert.deepEqual(board.dependentsOf("Q1"), ["Q3"]);
+  assert.deepEqual(board.waitingOn("Q4"), ["Q2"]);
+  assert.throws(() => board.ask({ question: "Ship?", waitsFor: ["Q9"] }), /no question Q9/);
+});
+
+describe("the questions extension in a real pi session", { timeout: 240_000 }, () => {
+  test("ask returns at once, and @Q1 = … wakes the idle session with the answer", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool once: question 'Which export format?', options CSV and Parquet, not blocking. Then say only the code it returned.",
+    );
+    const asked = await pi.next(toolEnd("ask"));
+    await pi.next(settled);
+
+    pi.prompt("@Q1 = CSV");
+    await pi.next(settled);
+    pi.stop();
+
+    assert.match(textOf(asked.result), /^Q1 asked\. Keep working/);
+    const woke = pi.records.find((record) => record.type === "message_end" && record.message.role === "custom");
+    assert.match(JSON.stringify(woke.message.content), /Final answer to Q1 \(Which export format\?\): CSV/);
+  });
+
+  test("a line that starts with @Q1 goes to the question's agent, never to the session", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool once: question 'Which export format?', not blocking. Then say only the code it returned.",
+    );
+    await pi.next(toolEnd("ask"));
+    await pi.next(settled);
+    const runsBefore = pi.records.filter((record) => record.type === "agent_start").length;
+
+    pi.prompt("@Q1 Which of CSV or Parquet opens in a spreadsheet? Answer in one word.");
+    const thread = await pi.waitForThread("Q1", (message) => message.from === "agent");
+    pi.stop();
+
+    assert.equal(pi.records.filter((record) => record.type === "agent_start").length, runsBefore);
+    assert.deepEqual(thread[0], {
+      from: "user",
+      text: "Which of CSV or Parquet opens in a spreadsheet? Answer in one word.",
+    });
+    assert.match(thread.at(-1).text, /CSV/);
+  });
+
+  test("@Q1 b and the notes after it answer with option B, and the session hears the label and the notes", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool once: question 'Which export format?', options CSV and Parquet, not blocking. Then say only the code it returned.",
+    );
+    await pi.next(toolEnd("ask"));
+    await pi.next(settled);
+
+    pi.prompt("@Q1 b keep the old CSV too");
+    await pi.next(settled);
+    pi.stop();
+
+    const woke = pi.records.find((record) => record.type === "message_end" && record.message.role === "custom");
+    assert.match(JSON.stringify(woke.message.content), /Final answer to Q1 \(Which export format\?\): B\. Parquet/);
+    assert.match(JSON.stringify(woke.message.content), /The user's notes on it: keep the old CSV too/);
+  });
+
+  test("a blocking ask waits for @Q1 = … and returns the answer as its result", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool once: question 'May I delete the old exports?', blocking true. Then say only what it returned.",
+    );
+    await pi.next((record) => record.type === "tool_execution_start" && record.toolName === "ask");
+
+    pi.prompt("@Q1 = yes, keep the last one");
+    const answered = await pi.next(toolEnd("ask"));
+    await pi.next(settled);
+    pi.stop();
+
+    assert.equal(textOf(answered.result), "Final answer to Q1: yes, keep the last one");
+  });
+});
+
+describe("stored question sets", { timeout: 240_000 }, () => {
+  test("every change lands in the session's file, and another session takes it up as context or resumes it", async () => {
+    const first = startPi();
+    first.prompt(
+      "Call the ask tool once: question 'Which export format?', not blocking. Then say only the code it returned.",
+    );
+    await first.next(toolEnd("ask"));
+    await first.next(settled);
+    first.prompt("@Q1 = CSV");
+    await first.next(settled);
+    first.stop();
+    const [record] = new QuestionStore(join(first.agentDir, "questions"), first.cwd).list();
+
+    const reader = startPi({ cwd: first.cwd, agentDir: first.agentDir });
+    reader.prompt(`/questions context ${record.sessionId}`);
+    reader.prompt("What was the final answer to Q1 in the questions you were given? Answer in one word.");
+    await reader.next(settled);
+    reader.stop();
+
+    const resumer = startPi({ cwd: first.cwd, agentDir: first.agentDir });
+    resumer.prompt(`/questions resume ${record.sessionId.slice(0, 8)}`);
+    const board = await resumer.waitForThread("Q1", (message) => message.text === "answer: CSV");
+    resumer.stop();
+
+    assert.deepEqual(
+      record.questions.map((question) => [question.code, question.status, question.answer]),
+      [["Q1", "final", "CSV"]],
+    );
+    const answer = reader.records
+      .filter((entry) => entry.type === "message_end" && entry.message.role === "assistant")
+      .at(-1);
+    assert.match(JSON.stringify(answer.message.content), /CSV/);
+    assert.equal(board.at(-1).text, "answer: CSV");
+  });
+});
+
+describe("a question's agent", { timeout: 120_000 }, () => {
+  test("runs as its own pi process and hands back each settled reply", async () => {
+    const replies = [];
+    const errors = [];
+    const done = new Promise((resolve) => {
+      const agent = new QuestionAgent({
+        cwd: mkdtempSync(join(tmpdir(), "question-agent-")),
+        model: MODEL,
+        onReply: (text) => {
+          replies.push(text);
+          agent.stop();
+          resolve();
+        },
+        onError: (message) => {
+          errors.push(message);
+          resolve();
+        },
+        onRevise: () => {},
+      });
+      agent.send("Reply with the single word PONG and nothing else.");
+    });
+
+    await done;
+
+    assert.deepEqual(errors, []);
+    assert.match(replies[0], /PONG/);
+  });
+
+  test("rewrites the question with revise_question, and the asking side receives the revision", async () => {
+    const revisions = [];
+    const errors = [];
+    const done = new Promise((resolve) => {
+      const agent = new QuestionAgent({
+        cwd: mkdtempSync(join(tmpdir(), "question-agent-")),
+        model: MODEL,
+        onReply: () => {
+          agent.stop();
+          resolve();
+        },
+        onError: (message) => {
+          errors.push(message);
+          resolve();
+        },
+        onRevise: (revision) => revisions.push(revision),
+      });
+      agent.send(
+        'You are the agent of the question "Which format?". The user says it is unclear. Call revise_question once with question set to exactly "Which export file format?" and nothing else, then reply DONE.',
+      );
+    });
+
+    await done;
+
+    assert.deepEqual(errors, []);
+    assert.deepEqual(revisions, [{ question: "Which export file format?" }]);
+  });
+
+  test("puts context the user asks for in the description, the lead under the title, and leaves the title alone", async () => {
+    const revisions = [];
+    const errors = [];
+    const done = new Promise((resolve) => {
+      const agent = new QuestionAgent({
+        cwd: mkdtempSync(join(tmpdir(), "question-agent-")),
+        model: MODEL,
+        onReply: () => {
+          agent.stop();
+          resolve();
+        },
+        onError: (message) => {
+          errors.push(message);
+          resolve();
+        },
+        onRevise: (revision) => revisions.push(revision),
+      });
+      agent.send(
+        'You are the agent of question Q1, "Which export format?", with options CSV and Parquet. The user says: expand the context, I do not know why this matters. Revise the question with revise_question once, then reply DONE.',
+      );
+    });
+
+    await done;
+
+    assert.deepEqual(errors, []);
+    assert.equal(revisions.length, 1);
+    assert.equal(typeof revisions[0].description, "string");
+    assert.ok(revisions[0].question === undefined || revisions[0].question.length < 80, revisions[0].question);
+  });
+});
