@@ -2,7 +2,7 @@
 
 Non-blocking Q&A extension for [pi](https://pi.dev): gives every session `ask`, `reopen_question`, per-question discussion agents, and a native [Glimpse](https://github.com/hazat/glimpse) questions window opened from a status line above the editor.
 
-![@outputty/piqa questions window](assets/window.png)
+![@outputty/piqa questions window](https://raw.githubusercontent.com/outputty/piqa/main/assets/window.png)
 
 ## Installation
 
