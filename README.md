@@ -55,7 +55,7 @@ The window works like Notion, where every question, every section and the summar
 
 ### Tools & commands
 
-- **`ask`**: asks one question and returns its code immediately (`blocking: true` waits for the final answer). Supports `description`, `example`, `options`, `section`, `preamble`, `parent`, `multiple`, `exclusive`, and `waitsFor`.
+- **`ask`**: asks one question and returns its code immediately (`blocking: true` waits for the final answer). Supports `description`, `example`, `options`, `section`, `preamble`, `parent`, `multiple`, `exclusive`, and `waitsFor`. Every example, the question's and each option's, is one file that runs as is in an empty folder, with the repo's definitions it uses pasted in.
 - **`reopen_question`**: sends a final answer back to the user with `why`, reopening the question and any answered questions that depended on it.
 - **`answer_question`**: answers a question, or replaces its answer, when you tell the session your answer in the conversation, shown as `Session answered for you`; its result hands over the answers it released.
 - **`close_questions`**: closes the questions window; the status line or an `@Q1` line opens it again.
