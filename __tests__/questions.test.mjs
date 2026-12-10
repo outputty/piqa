@@ -606,6 +606,57 @@ test("the window page opens a question from the sidebar, marks what a waiting qu
   assert.deepEqual(resized, { grew: 100, shrunk: 38, header: true });
 });
 
+test("the window page's sidebar resizes by its edge and folds to a rail and back, and in a narrow window the page shrinks so a long code line scrolls inside its block", async (t) => {
+  const board = new QuestionBoard();
+  board.ask({
+    question: "Keep this call?",
+    example:
+      'const exported = await reports.table("orders").export({ format: "parquet", compression: "zstd", partitionBy: ["tenant", "day"] });',
+    section: "Export",
+  });
+  const win = open(pageHtml(), { hidden: true, width: 600, height: 500 });
+  t.after(() => win.close());
+  await new Promise((resolve) => win.on("ready", resolve));
+  const run = (js) => {
+    const message = new Promise((resolve) => win.once("message", resolve));
+    win.send(
+      `(async () => { const tick = () => new Promise((resolve) => setTimeout(resolve, 20)); ${js} })().catch((error) => glimpse.send({ error: String(error) }))`,
+    );
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`no answer to: ${js.slice(0, 80)}`)), 5000),
+    );
+    return Promise.race([message, timeout]);
+  };
+
+  win.send(`render(${JSON.stringify(pageState(board, view({ active: "Q1" })))})`);
+  const narrow = await run(`{
+    await tick();
+    glimpse.send({ overflow: document.documentElement.scrollWidth - innerWidth, codeScrolls: [...document.querySelectorAll("main pre")].some((pre) => pre.scrollWidth > pre.clientWidth) });
+  }`);
+  const resized = await run(`{
+    const sidebar = () => document.querySelector(".sidebar");
+    const edge = document.querySelector(".sidebar-splitter");
+    edge.dispatchEvent(new MouseEvent("mousedown", { clientX: 270, bubbles: true }));
+    document.dispatchEvent(new MouseEvent("mousemove", { clientX: 200 }));
+    document.dispatchEvent(new MouseEvent("mouseup", {}));
+    await tick();
+    const dragged = sidebar().offsetWidth;
+    edge.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await tick();
+    const restored = sidebar().offsetWidth;
+    document.querySelector(".sidebar-toggle").click();
+    await tick();
+    const rail = { sidebar: sidebar() === null, rail: document.querySelector(".sidebar-rail").offsetWidth < 50 };
+    document.querySelector(".sidebar-toggle").click();
+    await tick();
+    glimpse.send({ dragged, restored, rail, back: sidebar().offsetWidth });
+  }`);
+  win.close();
+
+  assert.deepEqual(narrow, { overflow: 0, codeScrolls: true });
+  assert.deepEqual(resized, { dragged: 200, restored: 270, rail: { sidebar: true, rail: true }, back: 270 });
+});
+
 test("the window page folds every earlier round to its time and summary, keeps an answered question while its page is open, replaces an answer with a new pick, and draws mermaid diagrams in a sandbox", async (t) => {
   const html = pageHtml();
   const board = new QuestionBoard();

@@ -40,8 +40,14 @@ const ui = {
   /** The waiting question the pointer rests on, whose unanswered questions are marked. */
   hovered: undefined as string | undefined,
   askHeight: 60,
+  sidebarWidth: 270,
+  isSidebarOpen: true,
 };
 const SMALLEST_ASK = 38;
+const SIDEBAR_WIDTH = 270;
+const SMALLEST_SIDEBAR = 180;
+// The page keeps at least this much room, so a wide sidebar never squeezes it shut.
+const SMALLEST_PAGE = 320;
 const STATUS_MARK = { open: "○", blocking: "●", waits: "◌", answered: "✓", dropped: "–" };
 const STATUS_TEXT = {
   open: "",
@@ -91,11 +97,22 @@ function App({ state }: { state: PageState }) {
   return (
     <>
       {state.error && <div class="mx-3.5 my-2 rounded-md border border-err px-2.5 py-1.5 text-err">{state.error}</div>}
-      <div class="grid min-h-0 flex-1 grid-cols-[270px_1fr]">
-        <aside class="sidebar flex min-h-0 flex-col border-r border-line bg-panel text-sm">
-          <Sidebar state={state} />
-        </aside>
-        <main class="flex min-h-0 flex-col">
+      <div class="flex min-h-0 flex-1">
+        {ui.isSidebarOpen ? (
+          <aside
+            class="sidebar relative flex min-h-0 shrink-0 flex-col border-r border-line bg-panel text-sm"
+            style={{ width: ui.sidebarWidth + "px" }}
+          >
+            <Sidebar state={state} />
+            <SidebarSplitter />
+          </aside>
+        ) : (
+          <aside class="sidebar-rail flex shrink-0 flex-col items-center border-r border-line bg-panel px-1.5 py-2.5">
+            <SidebarToggle />
+          </aside>
+        )}
+        {/* min-w-0 lets the page shrink below its widest line, so a long code line scrolls in its block. */}
+        <main class="flex min-w-0 min-h-0 flex-1 flex-col">
           {state.page ? (
             <Page key={state.page.code} question={state.page} />
           ) : state.section ? (
@@ -165,15 +182,18 @@ function Sidebar({ state }: { state: PageState }) {
   return (
     <>
       <div class="flex-1 overflow-auto px-2 py-2.5">
-        <div
-          class={cx(
-            "summary-link mb-2 flex cursor-pointer items-baseline gap-1.5 rounded-md px-2 py-0.5 font-semibold hover:bg-line",
-            state.isSummaryOpen && "selected bg-line",
-          )}
-          onClick={() => send({ action: "openSummary" })}
-        >
-          <span class="w-3 shrink-0 text-accent">★</span>
-          <span>Summary</span>
+        <div class="mb-2 flex items-center gap-1">
+          <div
+            class={cx(
+              "summary-link flex flex-1 cursor-pointer items-baseline gap-1.5 rounded-md px-2 py-0.5 font-semibold hover:bg-line",
+              state.isSummaryOpen && "selected bg-line",
+            )}
+            onClick={() => send({ action: "openSummary" })}
+          >
+            <span class="w-3 shrink-0 text-accent">★</span>
+            <span>Summary</span>
+          </div>
+          <SidebarToggle />
         </div>
         {state.sections.length === 0 && (
           <p class="text-muted">{state.hideAnswered ? "Every question is answered." : "No questions yet."}</p>
@@ -781,6 +801,63 @@ function Composer({ draftKey, placeholder, submit }: { draftKey: string; placeho
         />
       </div>
     </div>
+  );
+}
+
+// The sidebar's icon button: it folds the sidebar to a rail, and on the rail it brings the sidebar back.
+function SidebarToggle() {
+  const label = ui.isSidebarOpen ? "Collapse sidebar" : "Expand sidebar";
+  return (
+    <button
+      type="button"
+      class="sidebar-toggle shrink-0 cursor-pointer rounded-md p-1 text-muted hover:bg-line hover:text-fg"
+      title={label}
+      aria-label={label}
+      onClick={() => {
+        ui.isSidebarOpen = !ui.isSidebarOpen;
+        refresh();
+      }}
+    >
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.4"
+        aria-hidden="true"
+      >
+        <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
+        <line x1="6" y1="2.5" x2="6" y2="13.5" />
+      </svg>
+    </button>
+  );
+}
+
+// The sidebar's right edge: dragging it sets the sidebar's width, a double click restores the default.
+function SidebarSplitter() {
+  const resize = (width: number) => {
+    ui.sidebarWidth = Math.max(SMALLEST_SIDEBAR, Math.min(window.innerWidth - SMALLEST_PAGE, width));
+    refresh();
+  };
+  const drag = (start: MouseEvent) => {
+    start.preventDefault();
+    const from = ui.sidebarWidth - start.clientX;
+    const move = (event: MouseEvent) => resize(from + event.clientX);
+    const stop = () => {
+      document.removeEventListener("mousemove", move);
+      document.removeEventListener("mouseup", stop);
+    };
+    document.addEventListener("mousemove", move);
+    document.addEventListener("mouseup", stop);
+  };
+  return (
+    <div
+      class="sidebar-splitter absolute top-0 -right-[4px] bottom-0 z-10 w-[7px] cursor-col-resize hover:bg-line"
+      title="Drag to resize · double-click to restore"
+      onMouseDown={drag}
+      onDblClick={() => resize(SIDEBAR_WIDTH)}
+    />
   );
 }
 
