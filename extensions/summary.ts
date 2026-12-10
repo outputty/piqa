@@ -18,16 +18,20 @@ export interface SummaryOptions {
  * model, so the summary never holds up the session or the window.
  *
  * Examples:
- *   const summary = await summarizeRound([{ from: "user", text: "which is faster?" }, { from: "agent", text: "Parquet, 4x" }], { cwd });
+ *   const summary = await summarizeRound(
+ *     [{ from: "user", text: "which is faster?" }, { from: "agent", text: "Parquet, 4x" }],
+ *     "question Q1, Which export format? (A. CSV, B. Parquet)",
+ *     { cwd },
+ *   );
  *   // "User asked which format is faster; agent said Parquet, by 4x."
  *
  * Raises:
  *   Error: when pi fails, times out or prints nothing.
  */
-export function summarizeRound(messages: ThreadMessage[], options: SummaryOptions): Promise<string> {
+export function summarizeRound(messages: ThreadMessage[], subject: string, options: SummaryOptions): Promise<string> {
   const model = options.model ? ["--model", options.model] : [];
   const prompt = [
-    `Summarize this exchange about a question in at most ${SUMMARY_WORDS} words, as one plain sentence: what was asked or decided, and the reply. Reply with the summary only.`,
+    `Summarize this exchange in at most ${SUMMARY_WORDS} words, as one plain sentence naming what was asked, decided or changed and the reply. It is about ${subject}; take the subject as known and never say something is missing. Reply with the summary only.`,
     ...messages.map((message) => `${message.from}: ${message.text}`),
   ].join("\n\n");
   return new Promise((resolve, reject) => {

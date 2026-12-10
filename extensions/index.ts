@@ -26,6 +26,8 @@ import { QuestionWindow } from "./window.ts";
 import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 
 const ENTRY_TYPE = "questions";
+/** The notes the extension writes into a thread as the agent's, which are not something the agent said. */
+const NOTE = /^(revised: |answered for you: |could not )/;
 /** The key of the summary page's steering among question codes, in the summaries being written. */
 const SUMMARY_KEY = "★summary";
 const WIDGET_KEY = "questions";
@@ -509,7 +511,9 @@ class QuestionSession {
     return [
       ...(ready.length > 1 ? [`${ready[0].code} and its follow-ups are answered:`] : []),
       ...ready.flatMap((question) => {
-        const discussion = question.thread.filter((message) => message.from === "agent").at(-1)?.text;
+        const discussion = question.thread
+          .filter((message) => message.from === "agent" && !NOTE.test(message.text))
+          .at(-1)?.text;
         return [
           `Final answer to ${question.code} (${question.question}): ${question.answer}`,
           ...(question.notes ? [`The user's notes on it: ${question.notes}`] : []),
@@ -690,6 +694,16 @@ class QuestionSession {
     }
   }
 
+  /** Names what a round is about, so its summary can name the question rather than guess at it. */
+  private subjectOf(code: string): string {
+    if (code === SUMMARY_KEY)
+      return "the executive summary page, where the user steers the whole solution and the session rewrites the summary";
+    if (code.startsWith(SECTION_KEY)) return `section ${code.slice(SECTION_KEY.length)} of the user's questions`;
+    const question = this.board.get(code);
+    const options = question.options.map((option, index) => `${String.fromCharCode(65 + index)}. ${option.label}`);
+    return `question ${code}, "${question.question}"${options.length ? ` (options ${options.join(", ")})` : ""}`;
+  }
+
   /** Writes one round's summary in the background, and stores it once it arrives. */
   private summarize(code: string, round: number, messages: ThreadMessage[], ctx: ExtensionContext): void {
     const key = `${code}:${round}`;
@@ -699,7 +713,9 @@ class QuestionSession {
     const available = ctx.modelRegistry.getAvailable().map((model) => `${model.provider}/${model.id}`);
     const session = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
     this.summaryQueue = this.summaryQueue
-      .then(() => summarizeRound(messages, { cwd: ctx.cwd, model: summaryModel(available, session) }))
+      .then(() =>
+        summarizeRound(messages, this.subjectOf(code), { cwd: ctx.cwd, model: summaryModel(available, session) }),
+      )
       .then((summary) => {
         this.summarizing.delete(key);
         if (code === SUMMARY_KEY) this.board.summarizeSteer(round, summary);
@@ -952,7 +968,7 @@ class QuestionSession {
     this.wake("question-changed", [
       `The user changed their answer to ${question.code} (${question.question}) from: ${before}, to: ${after}`,
       ...(dependents.length ? [`${dependents.join(", ")} waited for it and are open again.`] : []),
-      `Check the new answer against what you know, and call reopen_question with ${question.code} and why if it conflicts. Correct every answer, question and piece of work that relied on the old answer.`,
+      `The new answer is the user's decision and stands: do not reopen ${question.code} because it changed, only if it conflicts with a fact, a principle or the code. Reopen with reopen_question each other answer that relied on the old one and no longer holds, and correct the work built on the old answer.`,
     ]);
   }
 

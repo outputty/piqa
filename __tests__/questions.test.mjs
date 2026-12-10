@@ -953,7 +953,17 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       ["answer: CSV", "answer: Parquet"],
     );
     assert.ok(thread[0].summary.split(/\s+/).length <= 16, thread[0].summary);
+    // The summary knows its question, so it names the answer rather than guessing what was asked.
+    assert.match(thread[0].summary, /CSV/i);
+    assert.doesNotMatch(thread[0].summary, /not included|isn't included|missing|no question/i);
     assert.equal(thread[1].summary, undefined);
+    // A change is the user's decision: the session keeps it rather than sending it back.
+    assert.ok(
+      !pi.records.some(
+        (record) =>
+          record.type === "tool_execution_start" && record.toolName === "reopen_question" && record.args.code === "Q1",
+      ),
+    );
   });
 
   test("the question's agent answers for the user when their message states the choice, and the session hears the answer", async () => {
@@ -975,6 +985,8 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       /^answered for you: B\. Parquet/,
     );
     assert.match(JSON.stringify(woke.message.content), /Final answer to Q1 \(Which export format\?\): B\. Parquet/);
+    // The thread's own notes are not something the agent said.
+    assert.doesNotMatch(JSON.stringify(woke.message.content), /last said: (answered for you|revised)/);
   });
 
   test("an answer waits for its follow-ups, the session hears the whole tree at once, and a section's last answer starts its work", async () => {
