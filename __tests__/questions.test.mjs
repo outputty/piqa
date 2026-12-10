@@ -303,9 +303,13 @@ test("a section takes its preamble from its first question's ask, lists its ques
   );
 });
 
-test("the summary page lists each ticket as an executive summary, with its code before and after or its architecture, and a filed ticket's link", () => {
+test("the summary page lists each ticket as an executive summary, with its code before and after or its architecture, and a filed ticket's link, and every discussion round, the newest first", () => {
   const board = new QuestionBoard();
   board.ask({ question: "Which format?", section: "Export" });
+  board.addMessage("Q1", { from: "user", text: "which is smaller?", at: "2026-12-10T09:05:00.000Z" });
+  board.addMessage("Q1", { from: "agent", text: "Parquet, by 4x.", at: "2026-12-10T09:05:00.000Z" });
+  board.summarize("Q1", 1, "Asked which is smaller; Parquet, by 4x.");
+  board.addSectionMessage("Export", { from: "user", text: "why bronze?", at: "2026-12-10T09:10:00.000Z" });
   const ticket = {
     title: "Export the reports table",
     problem: "Users cannot export the table they see.",
@@ -362,11 +366,28 @@ test("the summary page lists each ticket as an executive summary, with its code 
   assert.match(summary.tickets[0].beforeHtml, /^<pre><code class="hljs">/);
   assert.equal(summary.after, undefined);
   assert.deepEqual(
-    summary.exchanges.map((exchange) => exchange.entries.map((entry) => [entry.title, entry.html])),
+    summary.discussions.map(({ label, index, place, exchange }) => [
+      label,
+      index,
+      place,
+      exchange.summary,
+      exchange.entries.map((entry) => [entry.title, entry.html]),
+    ]),
     [
-      [["Session", "<p>rewrote the summary after Export</p>\n"]],
-      [["You", "<p>use snappy everywhere</p>\n"]],
-      [["Session", "<p>rewrote the summary</p>\n"]],
+      ["Summary", 2, { summary: true }, undefined, [["Session", "<p>rewrote the summary</p>\n"]]],
+      ["Summary", 1, { summary: true }, undefined, [["You", "<p>use snappy everywhere</p>\n"]]],
+      ["Summary", 0, { summary: true }, undefined, [["Session", "<p>rewrote the summary after Export</p>\n"]]],
+      ["Export", 0, { section: "Export" }, undefined, [["You", "<p>why bronze?</p>\n"]]],
+      [
+        "Q1",
+        0,
+        { code: "Q1" },
+        "Asked which is smaller; Parquet, by 4x.",
+        [
+          ["You", "<p>which is smaller?</p>\n"],
+          ["Agent", "<p>Parquet, by 4x.</p>\n"],
+        ],
+      ],
     ],
   );
   const restored = new QuestionBoard(board.snapshot(), board.sectionSnapshot(), board.summarySnapshot());
@@ -844,6 +865,10 @@ test("the window page opens the summary from the top of the sidebar, leads with 
   const html = pageHtml();
   const board = new QuestionBoard();
   board.ask({ question: "Which format?", section: "Export" });
+  board.addMessage("Q1", { from: "user", text: "which is smaller?" });
+  board.addMessage("Q1", { from: "agent", text: "Parquet, by 4x." });
+  board.addMessage("Q1", { from: "user", text: "does CSV stream?" });
+  board.addMessage("Q1", { from: "agent", text: "Yes, row by row." });
   board.writeSummary(
     [
       {
@@ -929,6 +954,20 @@ test("the window page opens the summary from the top of the sidebar, leads with 
     selected: true,
   });
   assert.deepEqual(steer, { action: "steer", text: "use snappy everywhere" });
+
+  const rows = await run(
+    `glimpse.send({ labels: [...document.querySelectorAll(".discussion-head")].map((head) => head.firstChild.textContent) })`,
+  );
+  const clicked = await run(`document.querySelector('[data-discussion="Q1:0"] .discussion-head').click()`);
+  win.send(`render(${JSON.stringify(pageState(board, view({ active: "Q1" })))})`);
+  const round = await run(`{
+    await tick();
+    const round = document.querySelector('.exchange[data-exchange="0"]');
+    glimpse.send({ open: round.classList.contains("open"), entries: [...round.querySelectorAll(".entry .md")].map((entry) => entry.textContent.trim()) });
+  }`);
+  assert.deepEqual(rows, { labels: ["Summary", "Q1", "Q1"] });
+  assert.deepEqual(clicked, { action: "open", code: "Q1" });
+  assert.deepEqual(round, { open: true, entries: ["which is smaller?", "Parquet, by 4x."] });
 });
 
 test("the window page draws an agent's choices as buttons, sends a click as the user's pick, collects several before Send, and locks a picked offer", async (t) => {
