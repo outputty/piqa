@@ -512,6 +512,16 @@ test("the status line counts the questions and says how to open the window, or h
   );
 });
 
+test("the package ships the questions skill beside its extension, naming the tools the session asks and answers with", () => {
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.deepEqual(manifest.pi.skills, ["./skills"]);
+  assert.ok(manifest.files.includes("skills"));
+  const skill = readFileSync(new URL("../skills/questions/SKILL.md", import.meta.url), "utf8");
+  assert.match(skill, /^---\nname: questions\ndescription: .{20,1024}\n---/);
+  for (const tool of ["ask", "reopen_question", "drop_question", "answer_question", "write_summary", "close_questions"])
+    assert.ok(skill.includes("`" + tool + "`"), tool);
+});
+
 test("the window page opens a question from the sidebar, marks what a waiting question waits for, and its Ask box answers with a chosen option, in your own words after =, or asks the agent", async (t) => {
   const html = pageHtml();
   const board = new QuestionBoard();

@@ -1,5 +1,11 @@
 # @outputty/piqa
 
+## 0.4.0
+
+### Minor Changes
+
+- Ships the `questions` skill beside the extension, so `pi install npm:@outputty/piqa` also teaches the session how to ask: one `ask` call per question with its own example, sections that unblock work, follow-ups, dropping and recording answers, and the summary page's ticket cards.
+
 ## 0.3.1
 
 ### Patch Changes
