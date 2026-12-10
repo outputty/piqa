@@ -465,7 +465,7 @@ test("an example written as plain code keeps its lines as a code block, and one 
   const [plain, fenced] = ["Q1", "Q2"].map((code) => pageState(board, view({ active: code })).page.exampleHtml);
   assert.equal(
     plain,
-    '<pre><code class="hljs">const silver = engine.layer(&#34;silver&#34;)\n  .model(&#34;orders&#34;, Order);\nawait runner.run(gold); // today: throws  ←</code></pre>',
+    '<pre><code class="hljs"><span class="hljs-keyword">const</span> silver = engine.layer(<span class="hljs-string">&quot;silver&quot;</span>)\n  .model(<span class="hljs-string">&quot;orders&quot;</span>, Order);\n<span class="hljs-keyword">await</span> runner.run(gold); <span class="hljs-comment">// today: throws  ←</span></code></pre>',
   );
   assert.match(
     fenced,
