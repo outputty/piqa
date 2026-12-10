@@ -217,13 +217,15 @@ class QuestionSession {
       name: "write_summary",
       label: "Write summary",
       description:
-        "Rewrites the executive summary in the user's questions window: the decisions so far by section, what each spike found, and the questions still open. The user steers the whole solution from it.",
+        "Rewrites the summary page in the user's questions window as the ticket that will be built, as it stands now: the problem, the solution the answers decided with the call the user will write and its output, the questions still open, and checkable implementation criteria. It describes the work to be done, never the steps taken. The user steers the whole solution from it.",
       promptGuidelines: [
-        "Use write_summary after a section's work or spike is done, and after acting on the user's steering, so the summary always shows the decisions as they stand.",
+        "Use write_summary whenever answers reach you, after a section's work or spike, and after acting on the user's steering, so the summary always reads as the ticket you would file now.",
+        "Write the summary as the work to be done, folded from the answers and what the session found: never a log of what you or the user did.",
       ],
       parameters: Type.Object({
         summary: Type.String({
-          description: "The whole summary, markdown: decisions by section, spike findings, open questions",
+          description:
+            "The whole ticket as it stands, markdown: the problem, the decided solution with its end-to-end example, the open questions, the implementation criteria",
         }),
         after: Type.Optional(
           Type.String({ description: "The section whose finished work it follows, such as Export" }),
@@ -625,10 +627,10 @@ class QuestionSession {
           ...(discussion ? [`The question's agent last said: ${discussion.slice(0, CONTEXT_CHARS)}`] : []),
         ];
       }),
-      `Check each against what you know. If one conflicts with a fact, a principle or the code, call reopen_question with its code and why; otherwise start the work these answers unblock, with a spike where one settles a fact, while the user answers the rest.`,
+      `Check each against what you know. If one conflicts with a fact, a principle or the code, call reopen_question with its code and why; otherwise start the work these answers unblock, with a spike where one settles a fact, while the user answers the rest. Then rewrite the summary with write_summary as the ticket as it now stands.`,
       ...(isSectionDone
         ? [
-            `Every question in section ${section} is answered. Start that section's work now, while the user answers the other sections. When that work, or its spike, is done, rewrite the summary with write_summary, after ${section}.`,
+            `Every question in section ${section} is answered. Start that section's work now, while the user answers the other sections. When that work, or its spike, is done, rewrite the summary with write_summary, after ${section}, as the ticket with what it found.`,
           ]
         : []),
     ];
@@ -1052,7 +1054,7 @@ class QuestionSession {
     this.save();
     this.wake("questions-steer", [
       `The user steers the whole solution from the summary page: ${text}`,
-      "Act on it across the questions and your work: reopen answers it overturns with reopen_question, rewrite open questions with revise_question and section preambles with revise_section, ask new questions where needed, and correct the work built on what changed. Then rewrite the summary with write_summary.",
+      "Act on it across the questions and your work: reopen answers it overturns with reopen_question, rewrite open questions with revise_question and section preambles with revise_section, ask new questions where needed, and correct the work built on what changed. Then rewrite the summary with write_summary as the ticket as it now stands.",
     ]);
   }
 

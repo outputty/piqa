@@ -349,7 +349,7 @@ function SummaryPage({ summary }: { summary: PageSummaryPage }) {
           <p class="updated mb-5 text-sm text-muted">
             {summary.at
               ? "Updated " + clock(summary.at) + (summary.after ? " after " + summary.after : "")
-              : "The session writes the summary once a section's work is done."}
+              : "The session writes the ticket that will be built here, from your answers, as they reach it."}
           </p>
           {summary.html && <Markdown html={summary.html} />}
           <Part title="Steering">

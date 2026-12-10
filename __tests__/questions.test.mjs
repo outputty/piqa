@@ -362,15 +362,15 @@ test("several options can be picked when the question allows it, options in an e
   board.finalize("Q1", board.choiceAnswer("Q1", [1]));
   assert.equal(board.get("Q1").answer, "B. JSON lines");
   assert.throws(
-    () => board.revise("Q1", { question: "x" }),
-    /Q1 is answered; undo the answer before rewording its question/,
-  );
-  assert.throws(
     () => board.revise("Q1", { options: [{ label: "CSV" }] }),
     /Q1 is answered with JSON lines; undo the answer before dropping it/,
   );
-  board.revise("Q1", { options: [{ label: "Avro" }, { label: "CSV" }, { label: "JSON lines" }] });
-  assert.equal(board.get("Q1").answer, "C. JSON lines");
+  // An answered question keeps the words it was answered to, and takes the new options beside them.
+  board.revise("Q1", { question: "x", options: [{ label: "Avro" }, { label: "CSV" }, { label: "JSON lines" }] });
+  assert.deepEqual(
+    [board.get("Q1").question, board.get("Q1").answer, board.get("Q1").thread.at(-1).text],
+    ["Which export file format?", "C. JSON lines", "revised: the options (kept its question: it is answered)"],
+  );
 });
 
 test("hiding answered questions hides a section whose questions are all answered, and keeps an answered parent above an open follow-up", () => {
@@ -1251,7 +1251,10 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     pi.stop();
 
     const texts = thread.map((message) => message.text);
-    assert.ok(texts.includes("revised: the options"), JSON.stringify(texts));
+    assert.ok(
+      texts.some((text) => text.startsWith("revised: the options")),
+      JSON.stringify(texts),
+    );
     assert.match(
       texts.find((text) => text.startsWith("answered for you: ")),
       /^answered for you: C\. JSON lines/i,
@@ -1326,6 +1329,30 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     assert.equal(offer.from, "agent");
     assert.ok(offer.choices.length >= 2 && offer.choices.length <= 5, JSON.stringify(offer.choices));
     assert.ok(!thread.some((message) => /^answered for you: /.test(message.text)), "it asked before acting");
+  });
+
+  test("when answers reach the session it rewrites the summary as the ticket to build, not as a log of steps", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "We are adding a table export to a reports app. Call the ask tool once: question 'Which export format?', options CSV and Parquet, section Export, not blocking. Then say only DONE. Later, when an answer arrives, build nothing and run no commands in this empty folder: only act on the summary.",
+    );
+    await pi.next(settled);
+    pi.prompt("@Q1 b");
+    const written = await pi.next(toolEnd("write_summary"));
+    await pi.next(settled);
+    pi.stop();
+
+    const call = pi.records.find(
+      (record) => record.type === "tool_execution_start" && record.toolName === "write_summary",
+    );
+    assert.ok(!written.isError, textOf(written.result));
+    assert.match(call.args.summary, /Parquet/);
+    assert.match(call.args.summary, /problem|solution|criteria/i, call.args.summary);
+    assert.doesNotMatch(
+      call.args.summary,
+      /\b(I|we) (asked|answered|wrote|called)\b|the user (answered|picked|chose)/i,
+      call.args.summary,
+    );
   });
 
   test("a line that starts with @Q1 goes to the question's agent, never to the session", async () => {

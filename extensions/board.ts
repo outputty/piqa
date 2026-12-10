@@ -521,13 +521,17 @@ export class QuestionBoard {
     const question = this.get(code);
     const options = revision.options ?? question.options;
     requireLetters(options, revision.exclusive ?? question.exclusive);
-    const changed = Object.keys(revision).filter((key) => revision[key as keyof Revision] !== undefined);
-    if (question.status === "final") this.requireAnswerKept(question, changed, options);
+    const asked = Object.keys(revision).filter((key) => revision[key as keyof Revision] !== undefined);
+    // The answer was given to the question as worded, so an answered question keeps its words and takes the rest.
+    const kept = question.status === "final" ? asked.filter((key) => REWORDING.includes(key)) : [];
+    const changed = asked.filter((key) => !kept.includes(key));
+    if (question.status === "final") this.requireAnswerKept(question, options);
     const picked = this.pickedOptions(code).map((index) => question.options[index].label);
     Object.assign(question, Object.fromEntries(changed.map((key) => [key, revision[key as keyof Revision]])));
     // A kept pick may move to another letter, so the answer names it by its new one.
     if (picked.length) question.answer = picked.map((label) => `${letterOf(options, label)}. ${label}`).join("; ");
-    this.addMessage(code, { from: "agent", text: `revised: the ${changed.join(", ")}` });
+    const keptNote = kept.length ? ` (kept its ${kept.join(", ")}: it is answered)` : "";
+    this.addMessage(code, { from: "agent", text: `revised: the ${changed.join(", ") || "nothing"}${keptNote}` });
   }
 
   /**
@@ -549,11 +553,7 @@ export class QuestionBoard {
    * Raises:
    *   Error: naming what the user must undo first.
    */
-  private requireAnswerKept(question: Question, changed: string[], options: QuestionOption[]): void {
-    const reworded = changed.filter((key) => ["question", "description", "example"].includes(key));
-    // The answer was given to the question as worded; new words need a new answer.
-    if (reworded.length)
-      throw new Error(`${question.code} is answered; undo the answer before rewording its ${reworded.join(", ")}`);
+  private requireAnswerKept(question: Question, options: QuestionOption[]): void {
     const dropped = this.pickedOptions(question.code)
       .map((index) => question.options[index].label)
       .filter((label) => !options.some((option) => option.label === label));
@@ -725,6 +725,9 @@ function readPicks(answer: string, options: QuestionOption[]): number[] | undefi
   }
   return undefined;
 }
+
+/** The parts of a question its answer was given to, which an answered question keeps. */
+const REWORDING = ["question", "description", "example"];
 
 /** Names the letter an option has in a list, by its label. */
 function letterOf(options: QuestionOption[], label: string): string {
