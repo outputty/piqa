@@ -478,6 +478,13 @@ test("markdown in a question renders its code blocks highlighted, and raw HTML, 
     renderMarkdown("```ts\nconst row = 1;\n```"),
     '<pre><code class="hljs"><span class="hljs-keyword">const</span> row = <span class="hljs-number">1</span>;</code></pre>',
   );
+  // A fence that names no language, or one highlight.js does not know, is highlighted as the language it detects.
+  for (const fence of ["```", "```laygo"])
+    assert.match(
+      renderMarkdown(fence + "\nexport async function load(rows: string[]) {\n  return await db.insert(rows);\n}\n```"),
+      /<span class="hljs-keyword">export<\/span>/,
+      fence,
+    );
   assert.equal(
     renderMarkdown('<img src=x onerror="glimpse.send({action:1})">'),
     "&#60;img src=x onerror=&#34;glimpse.send({action:1})&#34;&#62;",
