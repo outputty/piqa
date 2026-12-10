@@ -13,7 +13,7 @@ pi install npm:@outputty/piqa
 - The window needs the native Glimpse binary, which `glimpseui`'s install script compiles (Xcode Command Line Tools on macOS). Without it, the status line names the build command, and `@Q1 …` lines still ask and answer.
 - A session that asks nothing shows no status line and loads neither the window nor its page renderer; both load at its first question, or when it resumes a stored set.
 - `pi update` updates `@outputty/piqa` in place.
-- The package also ships the `questions` skill: how a session asks with `ask` (one call per question with its own example, sections that unblock work, follow-ups) and handles the answers: an answer is checked when it arrives, and its work runs once, at its section's last answer. pi lists it with your other skills.
+- The package also ships the `questions` skill: how a session asks with `ask` (one call per question with its own example, sections that unblock work, follow-ups) and handles the answers: an answer is checked when it arrives, and at its section's last answer the session hands the section's checks and spikes to the section's agent with `section_work`, whose report comes back as a message. pi lists it with your other skills.
 
 ## How it works
 
@@ -55,7 +55,7 @@ The window works like Notion, where every question, every section and the summar
 
 ### Tools & commands
 
-- **`ask`**: asks one question and returns its code immediately (`blocking: true` waits for the final answer). Supports `description`, `example`, `options`, `section`, `preamble`, `parent`, `multiple`, `exclusive`, and `waitsFor`. Every example, the question's and each option's, is one file that runs as is in an empty folder, with the repo's definitions it uses pasted in.
+- **`ask`**: asks one question and returns its code immediately (`blocking: true` waits for the final answer). Supports `description`, `example`, `options`, `section`, `preamble`, `parent`, `multiple`, `exclusive`, and `waitsFor`. Every example, the question's and each option's, is one file that runs as is in an empty folder, with the repo's definitions it uses pasted in; `ask` refuses one that imports a relative path.
 - **`reopen_question`**: sends a final answer back to the user with `why`, reopening the question and any answered questions that depended on it.
 - **`answer_question`**: answers a question, or replaces its answer, when you tell the session your answer in the conversation, shown as `Session answered for you`; its result hands over the answers it released.
 - **`close_questions`**: closes the questions window; the status line or an `@Q1` line opens it again.
