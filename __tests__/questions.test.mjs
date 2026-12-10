@@ -574,7 +574,7 @@ test("the window page folds every earlier round to its time and summary, keeps a
   board.summarize(
     "Q1",
     1,
-    "You: Asked which format is smaller on a million rows of the reports table.\nAgent: Parquet with zstd, about four times smaller than CSV on the sample.",
+    "Compared sizes on a million rows of the reports table; Parquet with zstd came out about four times smaller than CSV, so it stays the pick.",
   );
   board.addMessage("Q1", { from: "user", text: "does CSV stream?" });
   board.addMessage("Q1", { from: "agent", text: "Yes, row by row." });
@@ -611,7 +611,7 @@ test("the window page folds every earlier round to its time and summary, keeps a
         return {
           timeWraps: getComputedStyle(time).whiteSpace,
           cut: summary.scrollWidth > summary.clientWidth,
-          bothLines: Math.round(summary.getBoundingClientRect().height / lineHeight) >= 2,
+          wraps: Math.round(summary.getBoundingClientRect().height / lineHeight) >= 2,
         };
       })(),
       open: [...document.querySelectorAll(".entry")].map((entry) => entry.textContent),
@@ -645,11 +645,11 @@ test("the window page folds every earlier round to its time and summary, keeps a
   assert.deepEqual(page, {
     rows: ["Q1", "Q2"],
     folded: [
-      `▸${time}You: Asked which format is smaller on a million rows of the reports table.\nAgent: Parquet with zstd, about four times smaller than CSV on the sample.`,
+      `▸${time}Compared sizes on a million rows of the reports table; Parquet with zstd came out about four times smaller than CSV, so it stays the pick.`,
       `▸${new Date(board.get("Q1").thread[2].at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}You: …\nAgent: …`,
     ],
     // The time never wraps, and the summary shows whole, its two lines one under the other.
-    layout: { timeWraps: "nowrap", cut: false, bothLines: true },
+    layout: { timeWraps: "nowrap", cut: false, wraps: true },
     open: ["▾You answeredB. Parquet\n"],
     checked: [false, true],
     // No allow-scripts: a script in a diagram never runs, inside its frame or out of it.
@@ -1146,9 +1146,9 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       thread.map((message) => message.text),
       ["answer: CSV", "answer: Parquet"],
     );
-    // One line per speaker, each whole: the opener's, and the reply's when there is one.
-    assert.match(thread[0].summary, /^You: /, thread[0].summary);
-    assert.ok(thread[0].summary.split("\n").length <= 2, thread[0].summary);
+    // One line of what the round did, with no speaker and no ask-and-answer.
+    assert.equal(thread[0].summaryShape, "actions");
+    assert.doesNotMatch(thread[0].summary, /\n|^(You|Agent|Session):|\b(asked|answered)\b/i, thread[0].summary);
     // The summary knows its question, so it names the answer rather than guessing what was asked.
     assert.match(thread[0].summary, /CSV/i);
     assert.doesNotMatch(thread[0].summary, /not included|isn't included|missing|no question/i);

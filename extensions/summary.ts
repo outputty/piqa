@@ -2,10 +2,8 @@ import { spawn } from "node:child_process";
 import { QUESTION_AGENT_ENV } from "./agent.ts";
 import type { ThreadMessage } from "./board.ts";
 
-/** The words each line of a summary asks for; the window shows a summary whole, never cut. */
+/** The words a summary asks for; the window shows a summary whole, never cut. */
 export const SUMMARY_WORDS = 15;
-/** How a summary names each speaker, the names the window titles their messages with. */
-const SPEAKER = { user: "You", agent: "Agent", session: "Session" };
 const SUMMARY_TIMEOUT_MS = 60_000;
 
 /** How a summary is written: in which folder and on which model. */
@@ -33,7 +31,7 @@ export interface SummaryOptions {
 export function summarizeRound(messages: ThreadMessage[], subject: string, options: SummaryOptions): Promise<string> {
   const model = options.model ? ["--model", options.model] : [];
   const prompt = [
-    `Summarize this exchange as two lines: first what the opener said, asked, decided or changed, starting "${SPEAKER.user}: ", or "${SPEAKER.session}: " when the session opened it; then the reply, starting "${SPEAKER.agent}: ". Each line is one plain sentence of at most ${SUMMARY_WORDS} words. Leave out the second line when there is no reply. It is about ${subject}; take the subject as known and never say something is missing. Reply with the lines only.`,
+    `Write one line on what this exchange did, as actions in the past tense, such as "Questioned CSV streaming; kept Parquet with zstd" or "Disagreed with the bronze layout; moved exports to silver": decided, disagreed with, questioned, dropped, added, changed, confirmed. At most ${SUMMARY_WORDS} words. Name no speaker, and never write who asked or answered what. It is about ${subject}; take the subject as known and never say something is missing. Reply with the line only.`,
     ...messages.map((message) => `${message.from}: ${message.text}`),
   ].join("\n\n");
   return new Promise((resolve, reject) => {
@@ -57,13 +55,13 @@ export function summarizeRound(messages: ThreadMessage[], subject: string, optio
   });
 }
 
-/** Keeps the summary's lines whole, one per speaker, dropping only blank lines around them. */
+/** Keeps the summary whole, as one line: a model that breaks it over lines has them joined, never cut. */
 function summaryLines(output: string): string {
   return output
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean)
-    .join("\n");
+    .join(" ");
 }
 
 /**

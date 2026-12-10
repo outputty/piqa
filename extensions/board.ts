@@ -1,3 +1,6 @@
+/** Marks a summary written as one line of actions, so one in an older shape is written again. */
+export const SUMMARY_SHAPE = "actions";
+
 /** Whether a question still waits for the user's final answer, has one, or was dropped by the session that asked it. */
 export type QuestionStatus = "open" | "final" | "dropped";
 
@@ -7,8 +10,10 @@ export interface ThreadMessage {
   text: string;
   /** When it was said, as an ISO time; a set stored before times were kept has none. */
   at?: string;
-  /** On the message that opens a round: the round in at most 15 words, once it is written. */
+  /** On the message that opens a round: what the round did, in one line, once it is written. */
   summary?: string;
+  /** The shape the summary was written in; a summary in an older shape is written again. */
+  summaryShape?: string;
   /** Choices the agent offered under this message, which the user clicks in place of typing. */
   choices?: string[];
   /** Whether the user may pick several of the choices. */
@@ -174,7 +179,9 @@ export class QuestionBoard {
   summarizeSteer(round: number, summary: string): void {
     const opening = this.summaryRounds()[round - 1]?.messages[0];
     // A round can vanish when the user resumes another set while its summary is written.
-    if (opening) opening.summary = summary;
+    if (!opening) return;
+    opening.summary = summary;
+    opening.summaryShape = SUMMARY_SHAPE;
   }
 
   /** Splits the summary's steering into rounds, as a question's discussion is split. */
@@ -273,7 +280,9 @@ export class QuestionBoard {
   summarizeSection(name: string, round: number, summary: string): void {
     const opening = this.sectionRounds(name)[round - 1]?.messages[0];
     // A round can vanish when the user resumes another set while its summary is written.
-    if (opening) opening.summary = summary;
+    if (!opening) return;
+    opening.summary = summary;
+    opening.summaryShape = SUMMARY_SHAPE;
   }
 
   /**
@@ -363,7 +372,9 @@ export class QuestionBoard {
   summarize(code: string, round: number, summary: string): void {
     const opening = this.roundsOf(code)[round - 1]?.messages[0];
     // A round can vanish when the user resumes another set while its summary is written.
-    if (opening) opening.summary = summary;
+    if (!opening) return;
+    opening.summary = summary;
+    opening.summaryShape = SUMMARY_SHAPE;
   }
 
   /**
