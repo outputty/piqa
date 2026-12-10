@@ -1,5 +1,11 @@
 # @outputty/piqa
 
+## 0.7.0
+
+### Minor Changes
+
+- Answer rounds cost less: an answer that does not finish its section asks the session only for a check, and the work, its spike and the summary run once at the section's last answer. Question and section agents run on the newest Sonnet of the session's provider instead of the session's model.
+
 ## 0.6.1
 
 ### Patch Changes
