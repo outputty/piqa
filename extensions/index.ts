@@ -8,6 +8,7 @@ import {
 import { join } from "node:path";
 import { QuestionAgent, QUESTION_AGENT_ENV, type AgentAnswer } from "./agent.ts";
 import {
+  DEFAULT_SECTION,
   QuestionBoard,
   type AnswerBy,
   type AskInput,
@@ -99,6 +100,7 @@ class QuestionSession {
         "Keep question to one short sentence, the page's title, and put what it is about and why it is asked in description.",
         "Use ask for every question to the user, one call per question, with its own example and its options; give each option a context saying what exactly it does, with an example, and why it is suggested or not. Leave out an Other option: the user answers in their own words in the window's Ask box.",
         "Give each top question a short section, such as Export or Permissions, reusing an earlier question's section where it fits, so the window groups questions by topic; a follow-up stays in its parent's section.",
+        "Make each section unblock one piece of work on its own: an answer reaches you once its question and every follow-up under it are answered, and a section's last answer tells you to start that section's work while the user answers the rest.",
         "Pass parent to ask for a follow-up to an earlier question, so the questions form a tree; a follow-up goes at most two levels below a top question (Q1, Q1a, Q1aa).",
         "Set blocking in ask only when the next step cannot start without the answer; otherwise keep working.",
         'Set multiple in ask when the user may pick several options, and exclusive for options that cannot hold together, such as [["A", "B"]].',
@@ -170,7 +172,7 @@ class QuestionSession {
           content: [
             {
               type: "text",
-              text: `${params.code} is open again${also}; each next final answer arrives as a message.`,
+              text: `${params.code} is open again${also}; each next answer arrives as a message once its follow-ups are answered.`,
             },
           ],
           details: {},
@@ -191,7 +193,7 @@ class QuestionSession {
         content: [
           {
             type: "text" as const,
-            text: `${question.code} asked. Keep working; its final answer arrives as a message.`,
+            text: `${question.code} asked. Keep working; its answer arrives as a message once it and its follow-ups are answered.`,
           },
         ],
         details: { code: question.code },
@@ -303,14 +305,43 @@ class QuestionSession {
   private deliver(question: Question): void {
     const waiter = this.waiters.get(question.code);
     this.waiters.delete(question.code);
-    if (waiter) return waiter(question.answer ?? "");
-    const discussion = question.thread.filter((message) => message.from === "agent").at(-1)?.text;
-    this.wake("question-final", [
-      `Final answer to ${question.code} (${question.question}): ${question.answer}`,
-      ...(question.notes ? [`The user's notes on it: ${question.notes}`] : []),
-      ...(discussion ? [`The question's agent last said: ${discussion.slice(0, CONTEXT_CHARS)}`] : []),
-      `Check it against what you know. If it conflicts with a fact, a principle or the code, call reopen_question with ${question.code} and why; otherwise go on with it.`,
-    ]);
+    // A blocking ask waits for this answer alone, so it never holds.
+    if (waiter) {
+      this.board.markSent([question.code]);
+      this.save();
+      return waiter(question.answer ?? "");
+    }
+    const ready = this.board.readyToSend(question.code);
+    // An answer whose follow-ups are open stays held; the session hears its whole tree at once.
+    if (ready.length === 0) return;
+    this.board.markSent(ready.map((answered) => answered.code));
+    this.save();
+    this.wake("question-final", this.releaseLines(ready, question.section ?? DEFAULT_SECTION));
+  }
+
+  /**
+   * Writes the message that hands a finished tree to the session: each answer with its notes and its agent's last
+   * words, and, when the tree was the last open part of its section, that the section's work can start.
+   */
+  private releaseLines(ready: Question[], section: string): string[] {
+    const isSectionDone = this.board.openInSection(section).length === 0;
+    return [
+      ...(ready.length > 1 ? [`${ready[0].code} and its follow-ups are answered:`] : []),
+      ...ready.flatMap((question) => {
+        const discussion = question.thread.filter((message) => message.from === "agent").at(-1)?.text;
+        return [
+          `Final answer to ${question.code} (${question.question}): ${question.answer}`,
+          ...(question.notes ? [`The user's notes on it: ${question.notes}`] : []),
+          ...(discussion ? [`The question's agent last said: ${discussion.slice(0, CONTEXT_CHARS)}`] : []),
+        ];
+      }),
+      `Check each against what you know. If one conflicts with a fact, a principle or the code, call reopen_question with its code and why; otherwise start the work these answers unblock, with a spike where one settles a fact, while the user answers the rest.`,
+      ...(isSectionDone
+        ? [
+            `Every question in section ${section} is answered. Start that section's work now, while the user answers the other sections.`,
+          ]
+        : []),
+    ];
   }
 
   /**
@@ -663,6 +694,8 @@ class QuestionSession {
     this.board.replace(code, answer, notes, by);
     this.reopenDependents(code, dependents);
     this.save();
+    // A held answer never reached the session, so the new one simply waits in its place.
+    if (question.delivery === "held") return;
     this.tellChanged(this.board.get(code), before, dependents);
   }
 
@@ -684,9 +717,12 @@ class QuestionSession {
     const question = this.board.get(code);
     const undone = question.answer + (question.notes ? ` - ${question.notes}` : "");
     const dependents = this.board.dependentsOf(code);
+    const wasHeld = question.delivery === "held";
     this.board.withdraw(code);
     this.reopenDependents(code, dependents);
     this.save();
+    // A held answer never reached the session, so there is nothing for it to correct.
+    if (wasHeld) return;
     this.tellUndone(question, undone, dependents);
   }
 

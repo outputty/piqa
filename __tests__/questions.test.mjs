@@ -233,6 +233,38 @@ test("an answer the question's agent gives on the user's word is titled as the a
   );
 });
 
+test("an answer is held until every question in its tree is answered, then sent with the tree, and a sent-back answer says why", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which format?", section: "Export" });
+  board.ask({ question: "Which compression?", parent: "Q1" });
+  board.ask({ question: "Where do files land?", section: "Export" });
+  const notes = () => pageState(board, view()).sections[0].rows.map((row) => [row.code, row.delivery ?? "open"]);
+
+  board.finalize("Q1", "Parquet");
+  const held = notes();
+  const heldReady = board.readyToSend("Q1").map((question) => question.code);
+  board.finalize("Q1a", "zstd");
+  const ready = board.readyToSend("Q1a").map((question) => question.code);
+  board.markSent(ready);
+  const sent = notes();
+  board.reopen("Q1a", "zstd is not in principles.md");
+
+  assert.deepEqual(held, [
+    ["Q1", "held until Q1a"],
+    ["Q1a", "open"],
+    ["Q2", "open"],
+  ]);
+  assert.deepEqual(heldReady, []);
+  assert.deepEqual(ready, ["Q1", "Q1a"]);
+  assert.deepEqual(sent, [
+    ["Q1", "sent"],
+    ["Q1a", "sent"],
+    ["Q2", "open"],
+  ]);
+  assert.deepEqual(board.openInSection("Export"), ["Q1a", "Q2"]);
+  assert.deepEqual(notes()[1], ["Q1a", "sent back: zstd is not in principles.md"]);
+});
+
 test("several options can be picked when the question allows it, options in an exclusive group cannot be picked together, and the agent's revision rewrites an open question", () => {
   const board = new QuestionBoard();
   board.ask({ question: "Which format?", options: [{ label: "CSV" }, { label: "Parquet" }] });
@@ -759,6 +791,37 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       /^answered for you: B\. Parquet/,
     );
     assert.match(JSON.stringify(woke.message.content), /Final answer to Q1 \(Which export format\?\): B\. Parquet/);
+  });
+
+  test("an answer waits for its follow-ups, the session hears the whole tree at once, and a section's last answer starts its work", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool three times, not blocking, one call after the other: first question 'Which format?' with section Export; then question 'Which compression?' with parent Q1; then question 'Where do files land?' with section Export. Then say only DONE.",
+    );
+    await pi.next(settled);
+    const woke = () =>
+      pi.records
+        .filter((record) => record.type === "message_end" && record.message.role === "custom")
+        .map((record) => record.message.content);
+
+    pi.prompt("@Q1 = Parquet");
+    await pi.waitForThread("Q1", (message) => message.text === "answer: Parquet");
+    const afterFirst = woke().length;
+    pi.prompt("@Q1a = zstd");
+    await pi.next(settled);
+    pi.prompt("@Q2 = S3");
+    await pi.next(settled);
+    pi.stop();
+
+    assert.equal(afterFirst, 0);
+    const [tree, section] = woke();
+    assert.match(
+      tree,
+      /^Q1 and its follow-ups are answered:\nFinal answer to Q1 \(Which format\?\): Parquet\nFinal answer to Q1a \(Which compression\?\): zstd/,
+    );
+    assert.doesNotMatch(tree, /Every question in section/);
+    assert.match(section, /Final answer to Q2 \(Where do files land\?\): S3/);
+    assert.match(section, /Every question in section Export is answered\. Start that section's work now/);
   });
 
   test("a line that starts with @Q1 goes to the question's agent, never to the session", async () => {

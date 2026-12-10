@@ -38,6 +38,11 @@ export interface Question {
   /** Groups of option letters of which the user may pick at most one, such as `[["A", "B"]]`. */
   exclusive?: string[][];
   status: QuestionStatus;
+  /**
+   * Whether the session has the answer: `held` while a question in its tree is still open, `sent` once the whole
+   * tree is answered and the session was told. A set stored before answers were held has none, and counts as sent.
+   */
+  delivery?: "held" | "sent";
   answer?: string;
   /** What the user added to a picked option, such as "but keep the old CSV too". */
   notes?: string;
@@ -235,6 +240,7 @@ export class QuestionBoard {
     this.requireAnswerable(code);
     const resolved = this.resolveAnswer(code, answer);
     question.status = "final";
+    question.delivery = "held";
     question.answer = resolved;
     question.notes = notes || undefined;
     this.addMessage(code, answerMessage(resolved, notes, by));
@@ -267,6 +273,7 @@ export class QuestionBoard {
     // Only an answer the session has seen can be sent back.
     if (question.status === "open") throw new Error(`${code} is still open`);
     question.status = "open";
+    question.delivery = undefined;
     question.answer = undefined;
     question.notes = undefined;
     this.addMessage(code, { from: "session", text: `reopened: ${why}` });
@@ -371,8 +378,41 @@ export class QuestionBoard {
       text: `withdrew: ${question.answer}${question.notes ? ` - ${question.notes}` : ""}`,
     });
     question.status = "open";
+    question.delivery = undefined;
     question.answer = undefined;
     question.notes = undefined;
+  }
+
+  /** Lists the open questions in the tree of a question's top question, which hold its answer back from the session. */
+  heldUntil(code: string): string[] {
+    return this.branch(this.get(this.rootOf(code)), 0)
+      .map((row) => row.question)
+      .filter((question) => question.status === "open")
+      .map((question) => question.code);
+  }
+
+  /**
+   * Lists the held answers in a question's tree that the session may now have: all of them once nothing in the tree
+   * is open, else none.
+   */
+  readyToSend(code: string): Question[] {
+    // An answer means little while the follow-ups that refine it are open, so the tree goes to the session whole.
+    if (this.heldUntil(code).length) return [];
+    return this.branch(this.get(this.rootOf(code)), 0)
+      .map((row) => row.question)
+      .filter((question) => question.delivery === "held");
+  }
+
+  /** Marks answers as told to the session. */
+  markSent(codes: string[]): void {
+    for (const code of codes) this.get(code).delivery = "sent";
+  }
+
+  /** Lists the open questions of a section, which keep its work from starting. */
+  openInSection(section: string): string[] {
+    return [...this.questions.values()]
+      .filter((question) => question.section === section && question.status === "open")
+      .map((question) => question.code);
   }
 
   /** Counts the open questions and the open ones a session waits on. */

@@ -226,6 +226,16 @@ function Row({
       <span class={cx("w-3 shrink-0", STATUS_TEXT[item.status] || "text-muted")}>{STATUS_MARK[item.status]}</span>
       <span class="font-bold">{item.code}</span>
       <span class={cx("flex-1 truncate", item.isContext && "text-muted")}>{item.question}</span>
+      {inTree && item.delivery && (
+        <span
+          class={cx(
+            "delivery max-w-[45%] shrink-0 truncate text-xs",
+            item.delivery.startsWith("sent back") ? "text-warn" : "text-muted",
+          )}
+        >
+          {item.delivery}
+        </span>
+      )}
       {item.thinking && <span class="text-muted">…</span>}
       {!inTree && (
         <span class={cx("text-xs whitespace-nowrap", STATUS_TEXT[item.status] || "text-muted")}>{item.badge}</span>

@@ -20,6 +20,8 @@ export interface PageRow {
   status: "open" | "answered" | "blocking" | "waits";
   /** The answer and notes, or the questions it waits for. */
   badge: string;
+  /** What the session has of it: `held until Q1a`, `sent`, or `sent back: why`; none for an open question. */
+  delivery?: string;
   /** An answered parent kept only so an open follow-up keeps its place while answered questions are hidden. */
   isContext: boolean;
   thinking: boolean;
@@ -173,6 +175,7 @@ function pageRow(board: QuestionBoard, row: TreeRow, view: PageView): PageRow {
     question: question.question,
     status: rowStatus(question, waiting),
     badge: rowBadge(question, waiting),
+    delivery: deliveryNote(board, question),
     isContext: view.hideAnswered && question.status === "final",
     thinking: view.thinking.has(question.code),
     rounds: board.roundsOf(question.code).length,
@@ -186,6 +189,17 @@ function rowStatus(question: Question, waiting: string[]): PageRow["status"] {
   if (question.status === "final") return "answered";
   if (waiting.length) return "waits";
   return question.blocking ? "blocking" : "open";
+}
+
+/** Says what the session has of a question's answer: held back by its open follow-ups, sent, or sent back with why. */
+function deliveryNote(board: QuestionBoard, question: Question): string | undefined {
+  const last = question.thread.at(-1);
+  if (question.status === "open")
+    return last?.from === "session" && last.text.startsWith("reopened: ")
+      ? "sent back: " + last.text.slice("reopened: ".length)
+      : undefined;
+  if (question.delivery !== "held") return "sent";
+  return "held until " + board.heldUntil(question.code).join(", ");
 }
 
 /** Writes a row's badge: the answer with its notes, the questions it waits for, or its state. */
