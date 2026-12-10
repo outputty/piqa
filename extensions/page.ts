@@ -1,6 +1,13 @@
 import hljs from "highlight.js/lib/common";
 import { Marked, type Tokens } from "marked";
-import { DEFAULT_SECTION, type Question, type QuestionBoard, type ThreadMessage, type TreeRow } from "./board.ts";
+import {
+  DEFAULT_SECTION,
+  type Question,
+  type QuestionBoard,
+  type ThreadMessage,
+  type TicketSummary,
+  type TreeRow,
+} from "./board.ts";
 
 /** Marks a section's key among question codes, in the agents at work: `§Export` is the Export section's agent. */
 export const SECTION_KEY = "§";
@@ -126,8 +133,24 @@ export interface PageSectionPage {
   exchanges: PageExchange[];
 }
 
-/** The executive summary's page: the session's summary of the whole solution and the user's steering. */
+/** One ticket on the summary page, its parts rendered to safe HTML. */
+export interface PageTicket {
+  title: string;
+  /** The filed ticket's link, and its short label, such as `#1783`; a draft has neither. */
+  url?: string;
+  label?: string;
+  problemHtml: string;
+  solutionHtml: string;
+  endStateHtml?: string;
+  architectureHtml?: string;
+  beforeHtml?: string;
+  afterHtml?: string;
+}
+
+/** The executive summary's page: the tickets the session will file, or has, and the user's steering. */
 export interface PageSummaryPage {
+  tickets: PageTicket[];
+  /** A summary written as one page, before the page listed tickets. */
   html?: string;
   at?: string;
   after?: string;
@@ -317,6 +340,7 @@ function sectionPage(board: QuestionBoard, name: string, view: PageView): PageSe
 function summaryPage(board: QuestionBoard): PageSummaryPage {
   const summary = board.getSummary();
   return {
+    tickets: (summary.tickets ?? []).map(pageTicket),
     html: summary.text ? renderMarkdown(summary.text) : undefined,
     at: summary.at,
     after: summary.after,
@@ -335,6 +359,26 @@ function summaryPage(board: QuestionBoard): PageSummaryPage {
 function fencedExample(example: string): string {
   if (/^\s*(```|~~~)/m.test(example)) return example;
   return "```\n" + example.replace(/\n+$/, "") + "\n```";
+}
+
+/** Describes one ticket of the summary page: its parts as safe HTML, its code before and after as code blocks. */
+function pageTicket(ticket: TicketSummary): PageTicket {
+  const code = (text: string | undefined) =>
+    text ? renderMarkdown("```" + (ticket.language ?? "") + "\n" + text.replace(/\n+$/, "") + "\n```") : undefined;
+  // Only a web link opens, as in the rest of the page.
+  const url = ticket.url && /^https?:\/\//i.test(ticket.url) ? ticket.url : undefined;
+  const number = url && /\/(?:issues|pull)\/(\d+)/.exec(url)?.[1];
+  return {
+    title: ticket.title,
+    url,
+    label: url ? (number ? "#" + number : "open") : undefined,
+    problemHtml: renderMarkdown(ticket.problem),
+    solutionHtml: renderMarkdown(ticket.solution),
+    endStateHtml: ticket.endState ? renderMarkdown(ticket.endState) : undefined,
+    architectureHtml: ticket.architecture ? renderMarkdown(ticket.architecture) : undefined,
+    beforeHtml: code(ticket.before),
+    afterHtml: code(ticket.after),
+  };
 }
 
 /** Lists the questions above one, top question first. */

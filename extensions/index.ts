@@ -18,6 +18,7 @@ import {
   type Section,
   type Summary,
   type ThreadMessage,
+  type TicketSummary,
 } from "./board.ts";
 import { pageState, SECTION_KEY, type PageMessage } from "./page.ts";
 import { readAddressed, readOptionAnswer, statusLine, type WindowState } from "./panel.ts";
@@ -218,25 +219,38 @@ class QuestionSession {
       name: "write_summary",
       label: "Write summary",
       description:
-        "Rewrites the summary page in the user's questions window as the ticket that will be built, as it stands now: the problem, the solution the answers decided with the call the user will write and its output, the questions still open, and checkable implementation criteria. It describes the work to be done, never the steps taken. The user steers the whole solution from it.",
+        "Rewrites the summary page in the user's questions window: one executive summary per ticket that will be filed, or is, as the answers stand now. Each has the problem, the solution and the end state in a sentence or two each, then either a high-level overview of the architecture change or, for one specific code change, the code before and after, and the ticket's link once it is filed. Never the full plan, and never a log of steps taken. The user steers the whole solution from it.",
       promptGuidelines: [
-        "Use write_summary whenever answers reach you, after a section's work or spike, and after acting on the user's steering, so the summary always reads as the ticket you would file now.",
-        "Write the summary as the work to be done, folded from the answers and what the session found: never a log of what you or the user did.",
+        "Use write_summary whenever answers reach you, after a section's work or spike, after filing a ticket, and after acting on the user's steering, so the page always shows the tickets as they stand.",
+        "In write_summary give each ticket either architecture, a high-level overview where a mermaid diagram fits, or before and after code for one specific change; keep problem, solution and endState to a sentence or two each.",
       ],
       parameters: Type.Object({
-        summary: Type.String({
-          description:
-            "The whole ticket as it stands, markdown: the problem, the decided solution with its end-to-end example, the open questions, the implementation criteria",
-        }),
+        tickets: Type.Array(
+          Type.Object({
+            title: Type.String({ description: "The ticket's title" }),
+            url: Type.Optional(Type.String({ description: "The filed ticket's link; leave out while it is a draft" })),
+            problem: Type.String({ description: "What is wrong or missing today, a sentence or two, markdown" }),
+            solution: Type.String({ description: "What the answers decided to build, a sentence or two, markdown" }),
+            endState: Type.Optional(Type.String({ description: "What holds once it is built, a sentence or two" })),
+            architecture: Type.Optional(
+              Type.String({
+                description: "A high-level overview of the architecture change, markdown; a mermaid block draws",
+              }),
+            ),
+            before: Type.Optional(Type.String({ description: "The code as it is today, for one specific change" })),
+            after: Type.Optional(Type.String({ description: "The same code once the ticket is built" })),
+            language: Type.Optional(Type.String({ description: "The language of before and after, such as ts" })),
+          }),
+        ),
         after: Type.Optional(
           Type.String({ description: "The section whose finished work it follows, such as Export" }),
         ),
       }),
-      execute: async (_id, params: { summary: string; after?: string }) => {
-        this.board.writeSummary(params.summary, params.after);
+      execute: async (_id, params: { tickets: TicketSummary[]; after?: string }) => {
+        this.board.writeSummary(params.tickets, params.after);
         this.save();
         return {
-          content: [{ type: "text" as const, text: "The summary in the user's window is rewritten." }],
+          content: [{ type: "text" as const, text: `The summary page shows ${params.tickets.length} ticket(s).` }],
           details: {},
         };
       },
@@ -628,10 +642,10 @@ class QuestionSession {
           ...(discussion ? [`The question's agent last said: ${discussion.slice(0, CONTEXT_CHARS)}`] : []),
         ];
       }),
-      `Check each against what you know. If one conflicts with a fact, a principle or the code, call reopen_question with its code and why; otherwise start the work these answers unblock, with a spike where one settles a fact, while the user answers the rest. Then rewrite the summary with write_summary as the ticket as it now stands.`,
+      `Check each against what you know. If one conflicts with a fact, a principle or the code, call reopen_question with its code and why; otherwise start the work these answers unblock, with a spike where one settles a fact, while the user answers the rest. Then rewrite the summary with write_summary: each ticket as it now stands.`,
       ...(isSectionDone
         ? [
-            `Every question in section ${section} is answered. Start that section's work now, while the user answers the other sections. When that work, or its spike, is done, rewrite the summary with write_summary, after ${section}, as the ticket with what it found.`,
+            `Every question in section ${section} is answered. Start that section's work now, while the user answers the other sections. When that work, or its spike, is done, rewrite the summary with write_summary, after ${section}, with each ticket as it now stands.`,
           ]
         : []),
     ];
@@ -1055,7 +1069,7 @@ class QuestionSession {
     this.save();
     this.wake("questions-steer", [
       `The user steers the whole solution from the summary page: ${text}`,
-      "Act on it across the questions and your work: reopen answers it overturns with reopen_question, rewrite open questions with revise_question and section preambles with revise_section, ask new questions where needed, and correct the work built on what changed. Then rewrite the summary with write_summary as the ticket as it now stands.",
+      "Act on it across the questions and your work: reopen answers it overturns with reopen_question, rewrite open questions with revise_question and section preambles with revise_section, ask new questions where needed, and correct the work built on what changed. Then rewrite the summary with write_summary: each ticket as it now stands.",
     ]);
   }
 

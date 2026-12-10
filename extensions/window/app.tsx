@@ -11,6 +11,7 @@ import type {
   PageSectionPage,
   PageState,
   PageSummaryPage,
+  PageTicket,
 } from "../page.ts";
 
 declare global {
@@ -349,8 +350,11 @@ function SummaryPage({ summary }: { summary: PageSummaryPage }) {
           <p class="updated mb-5 text-sm text-muted">
             {summary.at
               ? "Updated " + clock(summary.at) + (summary.after ? " after " + summary.after : "")
-              : "The session writes the ticket that will be built here, from your answers, as they reach it."}
+              : "The session lists the tickets it will file here, from your answers, as they reach it."}
           </p>
+          {summary.tickets.map((ticket) => (
+            <TicketCard key={ticket.title} ticket={ticket} />
+          ))}
           {summary.html && <Markdown html={summary.html} />}
           <Part title="Steering">
             {summary.exchanges.length === 0 && (
@@ -374,6 +378,56 @@ function SummaryPage({ summary }: { summary: PageSummaryPage }) {
         submit={submit}
       />
     </>
+  );
+}
+
+// One ticket as an executive summary: its title and link, the problem, the solution and the end state, then either
+// the architecture overview or the code before and after, side by side in reading order.
+function TicketCard({ ticket }: { ticket: PageTicket }) {
+  const Line = ({ label, html }: { label: string; html?: string }) =>
+    html ? (
+      <div class="grid grid-cols-[6.5rem_1fr] gap-x-3">
+        <span class="pt-1.5 text-sm font-semibold text-muted">{label}</span>
+        <Markdown html={html} />
+      </div>
+    ) : null;
+  return (
+    <section class="ticket my-6 rounded-lg border border-line p-4" data-ticket={ticket.title}>
+      <h2 class="mb-2 flex items-baseline gap-3 text-xl font-semibold">
+        <span class="flex-1">{ticket.title}</span>
+        {ticket.url ? (
+          <a class="ticket-link text-sm font-normal text-accent hover:underline" href={ticket.url}>
+            {ticket.label} ↗
+          </a>
+        ) : (
+          <span class="text-sm font-normal text-muted">draft</span>
+        )}
+      </h2>
+      <Line label="Problem" html={ticket.problemHtml} />
+      <Line label="Solution" html={ticket.solutionHtml} />
+      <Line label="End state" html={ticket.endStateHtml} />
+      {ticket.architectureHtml && (
+        <div class="architecture mt-3">
+          <Markdown html={ticket.architectureHtml} />
+        </div>
+      )}
+      {(ticket.beforeHtml || ticket.afterHtml) && (
+        <div class="change mt-3">
+          {ticket.beforeHtml && (
+            <>
+              <div class="text-sm font-semibold text-muted">Before</div>
+              <Markdown html={ticket.beforeHtml} />
+            </>
+          )}
+          {ticket.afterHtml && (
+            <>
+              <div class="mt-2 text-sm font-semibold text-muted">After</div>
+              <Markdown html={ticket.afterHtml} />
+            </>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 

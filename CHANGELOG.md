@@ -4,7 +4,7 @@
 
 ### Minor Changes
 
-- The summary page holds the ticket that will be built, as it stands: `write_summary` asks for the problem, the decided solution with its example, the open questions and the implementation criteria, never a log of steps, and the session rewrites it whenever answers reach it.
+- The summary page lists the tickets the session will file, or has, each as an executive summary: the problem, the solution and the end state, then either an architecture overview or the code before and after, and a filed ticket's link, which opens in the browser. The session rewrites them whenever answers reach it.
 - An answered question keeps its wording and still takes new options from its agent, so adding the user's choice and picking it works after a first answer.
 - Agents offer clickable choices in the discussion with `offer_choices`: a click sends the pick as your reply, and an offer that takes several collects checks before Send. Folded exchanges read as a table: an `HH:MM:SS` time that never wraps beside the whole summary, one concise line of what the exchange did (decided, questioned, disagreed with), never who asked or answered. An answer whose option label holds "; " now checks and highlights its option.
 

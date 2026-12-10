@@ -52,6 +52,8 @@ export class QuestionWindow {
       width: 960,
       height: 680,
       title: "Questions",
+      // A link, such as a filed ticket's, opens in the browser rather than replacing the page.
+      openLinks: true,
       hidden: process.env[WINDOW_ENV] === "hidden",
     });
     this.window.on("ready", () => {

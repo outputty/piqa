@@ -302,16 +302,63 @@ test("a section takes its preamble from its first question's ask, lists its ques
   );
 });
 
-test("the executive summary keeps the session's latest summary, the section it followed, and the user's steering", () => {
+test("the summary page lists each ticket as an executive summary, with its code before and after or its architecture, and a filed ticket's link", () => {
   const board = new QuestionBoard();
   board.ask({ question: "Which format?", section: "Export" });
-  board.writeSummary("## Export\nParquet with zstd.", "Export");
+  const ticket = {
+    title: "Export the reports table",
+    problem: "Users cannot export the table they see.",
+    solution: "An export writes it as Parquet with zstd.",
+    before: "export(rows)",
+    after: 'export(rows, { format: "parquet" })',
+    language: "ts",
+  };
+  board.writeSummary([ticket], "Export");
   board.addSteer("use snappy everywhere");
-  board.writeSummary("## Export\nParquet with snappy.");
+  board.writeSummary([
+    { ...ticket, url: "https://github.com/outputty/laygo/issues/1783" },
+    {
+      title: "Split readers by partition",
+      problem: "A reader reads the unfilled name.",
+      solution: "Read every value-layer.",
+      architecture: "Readers fan out per partition.",
+    },
+  ]);
 
   const { summary, isSummaryOpen } = pageState(board, view({ isSummaryOpen: true }));
   assert.equal(isSummaryOpen, true);
-  assert.equal(summary.html, "<h2>Export</h2>\n<p>Parquet with snappy.</p>\n");
+  assert.deepEqual(
+    summary.tickets.map((shown) => [
+      shown.title,
+      shown.url,
+      shown.label,
+      shown.problemHtml,
+      !!shown.beforeHtml,
+      !!shown.afterHtml,
+      shown.architectureHtml,
+    ]),
+    [
+      [
+        "Export the reports table",
+        "https://github.com/outputty/laygo/issues/1783",
+        "#1783",
+        "<p>Users cannot export the table they see.</p>\n",
+        true,
+        true,
+        undefined,
+      ],
+      [
+        "Split readers by partition",
+        undefined,
+        undefined,
+        "<p>A reader reads the unfilled name.</p>\n",
+        false,
+        false,
+        "<p>Readers fan out per partition.</p>\n",
+      ],
+    ],
+  );
+  assert.match(summary.tickets[0].beforeHtml, /^<pre><code class="hljs">/);
   assert.equal(summary.after, undefined);
   assert.deepEqual(
     summary.exchanges.map((exchange) => exchange.entries.map((entry) => [entry.title, entry.html])),
@@ -322,7 +369,7 @@ test("the executive summary keeps the session's latest summary, the section it f
     ],
   );
   const restored = new QuestionBoard(board.snapshot(), board.sectionSnapshot(), board.summarySnapshot());
-  assert.equal(restored.getSummary().text, "## Export\nParquet with snappy.");
+  assert.equal(restored.getSummary().tickets[1].title, "Split readers by partition");
 });
 
 test("several options can be picked when the question allows it, options in an exclusive group cannot be picked together, and the agent's revision rewrites an open question", () => {
@@ -728,7 +775,20 @@ test("the window page opens the summary from the top of the sidebar, shows when 
   const html = pageHtml();
   const board = new QuestionBoard();
   board.ask({ question: "Which format?", section: "Export" });
-  board.writeSummary("Parquet with **zstd**.", "Export");
+  board.writeSummary(
+    [
+      {
+        title: "Export the reports table",
+        url: "https://github.com/outputty/laygo/issues/1783",
+        problem: "Users cannot export the table they see.",
+        solution: "An export writes it as **Parquet** with zstd.",
+        before: "export(rows)",
+        after: 'export(rows, { format: "parquet" })',
+        language: "ts",
+      },
+    ],
+    "Export",
+  );
   const win = open(html, { hidden: true, width: 800, height: 600 });
   // A failed step must still close the window, or its process keeps the test run alive.
   t.after(() => win.close());
@@ -753,7 +813,13 @@ test("the window page opens the summary from the top of the sidebar, shows when 
     glimpse.send({
       title: document.querySelector("h1").textContent,
       updated: document.querySelector(".updated").textContent,
-      body: document.querySelector("article > .md").innerHTML,
+      ticket: [...document.querySelectorAll(".ticket")].map((ticket) => ({
+        title: ticket.querySelector("h2 span").textContent,
+        link: ticket.querySelector(".ticket-link")?.getAttribute("href"),
+        label: ticket.querySelector(".ticket-link")?.textContent,
+        parts: [...ticket.querySelectorAll(".grid > span")].map((label) => label.textContent),
+        code: [...ticket.querySelectorAll(".change pre")].map((block) => block.textContent),
+      })),
       selected: document.querySelector(".summary-link").classList.contains("selected"),
     });
   }`);
@@ -765,7 +831,15 @@ test("the window page opens the summary from the top of the sidebar, shows when 
   assert.deepEqual(page, {
     title: "Summary",
     updated: `Updated ${new Date(board.getSummary().at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })} after Export`,
-    body: "<p>Parquet with <strong>zstd</strong>.</p>\n",
+    ticket: [
+      {
+        title: "Export the reports table",
+        link: "https://github.com/outputty/laygo/issues/1783",
+        label: "#1783 ↗",
+        parts: ["Problem", "Solution"],
+        code: ["export(rows)", 'export(rows, { format: "parquet" })'],
+      },
+    ],
     selected: true,
   });
   assert.deepEqual(steer, { action: "steer", text: "use snappy everywhere" });
@@ -1219,7 +1293,7 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
   test("the session writes the executive summary and rewrites a section's preamble, which land in the stored set", async () => {
     const pi = startPi();
     pi.prompt(
-      "Call the ask tool once: question 'Which format?', section Export, not blocking. Then call revise_section with section Export and preamble exactly 'We add a Parquet export.' Then call write_summary with summary exactly 'Export: Parquet.' and after Export. Then say only DONE.",
+      "Call the ask tool once: question 'Which format?', section Export, not blocking. Then call revise_section with section Export and preamble exactly 'We add a Parquet export.' Then call write_summary with after Export and one ticket: title exactly 'Export', problem 'No export.', solution 'Parquet export.'. Then say only DONE.",
     );
     await pi.next(toolEnd("write_summary"));
     await pi.next(settled);
@@ -1233,7 +1307,7 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       .filter((entry) => entry.type === "custom" && entry.customType === "questions")
       .at(-1).data;
     assert.equal(stored.sections[0].preamble, "We add a Parquet export.");
-    assert.deepEqual([stored.summary.text, stored.summary.after], ["Export: Parquet.", "Export"]);
+    assert.deepEqual([stored.summary.tickets[0].title, stored.summary.after], ["Export", "Export"]);
   });
 
   test("the question's agent adds the user's own choice as an option and picks it, also on an answered question", async () => {
@@ -1331,7 +1405,7 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     assert.ok(!thread.some((message) => /^answered for you: /.test(message.text)), "it asked before acting");
   });
 
-  test("when answers reach the session it rewrites the summary as the ticket to build, not as a log of steps", async () => {
+  test("when answers reach the session it lists the tickets to build on the summary page, each as an executive summary, not a log of steps", async () => {
     const pi = startPi();
     pi.prompt(
       "We are adding a table export to a reports app. Call the ask tool once: question 'Which export format?', options CSV and Parquet, section Export, not blocking. Then say only DONE. Later, when an answer arrives, build nothing and run no commands in this empty folder: only act on the summary.",
@@ -1346,12 +1420,16 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       (record) => record.type === "tool_execution_start" && record.toolName === "write_summary",
     );
     assert.ok(!written.isError, textOf(written.result));
-    assert.match(call.args.summary, /Parquet/);
-    assert.match(call.args.summary, /problem|solution|criteria/i, call.args.summary);
+    const tickets = call.args.tickets;
+    assert.ok(tickets.length >= 1, JSON.stringify(call.args));
+    assert.match(JSON.stringify(tickets), /Parquet/);
+    assert.ok(
+      tickets.every((ticket) => ticket.problem && ticket.solution),
+      JSON.stringify(tickets),
+    );
     assert.doesNotMatch(
-      call.args.summary,
+      JSON.stringify(tickets),
       /\b(I|we) (asked|answered|wrote|called)\b|the user (answered|picked|chose)/i,
-      call.args.summary,
     );
   });
 

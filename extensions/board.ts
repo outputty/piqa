@@ -69,8 +69,31 @@ export interface Section {
 }
 
 /** The executive summary the session keeps of the whole solution, and what the user said to steer it. */
+/**
+ * One ticket on the summary page, as an executive summary rather than its plan: the problem, the solution and the end
+ * state, then either a high-level architecture overview or the code before and after.
+ */
+export interface TicketSummary {
+  title: string;
+  /** The filed ticket's link; a ticket without one is a draft. */
+  url?: string;
+  problem: string;
+  solution: string;
+  endState?: string;
+  /** A high-level overview of the architecture change, as markdown; a mermaid diagram draws. */
+  architecture?: string;
+  /** The code as it is today, for a ticket that is one specific change. */
+  before?: string;
+  /** The code once the ticket is built. */
+  after?: string;
+  /** The language of the before and after code, such as `ts`. */
+  language?: string;
+}
+
 export interface Summary {
-  /** The decisions by section, what each spike found, and what is still open, as markdown. */
+  /** The tickets that will be filed, or are, each as an executive summary. */
+  tickets?: TicketSummary[];
+  /** A summary written as one markdown page, before the page listed tickets. */
   text?: string;
   /** When the session last wrote it, as an ISO time. */
   at?: string;
@@ -159,8 +182,9 @@ export class QuestionBoard {
   }
 
   /** Replaces the executive summary with the session's new one, written after a section's work when one is named. */
-  writeSummary(text: string, after?: string): void {
-    this.summary.text = text;
+  writeSummary(tickets: TicketSummary[], after?: string): void {
+    this.summary.tickets = tickets;
+    this.summary.text = undefined;
     this.summary.at = new Date().toISOString();
     this.summary.after = after;
     this.summary.thread.push({
