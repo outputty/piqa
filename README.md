@@ -12,6 +12,7 @@ pi install npm:@outputty/piqa
 
 - The window needs the native Glimpse binary, which `glimpseui`'s install script compiles (Xcode Command Line Tools on macOS). Without it, the status line names the build command, and `@Q1 …` lines still ask and answer.
 - `pi update` updates `@outputty/piqa` in place.
+- The package also ships the `questions` skill: how a session asks with `ask` (one call per question with its own example, sections that unblock work, follow-ups) and handles the answers. pi lists it with your other skills.
 
 ## How it works
 
