@@ -939,6 +939,24 @@ test("a dropped question holds back no answer in its tree, and shows as dropped 
   assert.throws(() => board.drop("Q1", "x"), /Q1 is not open; only an open question can be dropped/);
 });
 
+test("an answer picks its options even when a label holds a semicolon, so the page checks them", () => {
+  const board = new QuestionBoard();
+  board.ask({
+    question: "How does a scope reach the engine?",
+    options: [{ label: "Drop s.engine(); hand the layer itself (Recommended)" }, { label: "Keep s.engine()" }],
+  });
+  board.ask({ question: "Which outputs?", options: [{ label: "CSV; quoted" }, { label: "JSON" }], multiple: true });
+  board.finalize("Q1", board.choiceAnswer("Q1", [0]));
+  board.finalize("Q2", board.choiceAnswer("Q2", [0, 1]));
+  board.ask({ question: "Own words?", options: [{ label: "CSV" }] });
+  board.finalize("Q3", "A. CSV but gzipped");
+
+  assert.deepEqual(
+    ["Q1", "Q2", "Q3"].map((code) => pageState(board, view({ active: code })).page.picked),
+    [[0], [0, 1], []],
+  );
+});
+
 test("a follow-up goes at most two levels below a top question", () => {
   const board = new QuestionBoard();
   board.ask({ question: "Where does the rebuild run?" });

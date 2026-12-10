@@ -512,10 +512,7 @@ export class QuestionBoard {
   pickedOptions(code: string): number[] {
     const question = this.get(code);
     if (question.status !== "final" || !question.answer) return [];
-    const parts = question.answer.split("; ").map((part) => /^([A-Z])\. (.*)$/.exec(part));
-    // An answer in the user's own words is not a list of options, even when it starts like one.
-    if (parts.some((part) => !part || question.options[part[1].charCodeAt(0) - 65]?.label !== part[2])) return [];
-    return parts.map((part) => part![1].charCodeAt(0) - 65);
+    return readPicks(question.answer, question.options) ?? [];
   }
 
   /**
@@ -676,6 +673,30 @@ function splitRounds(thread: ThreadMessage[]): Round[] {
     rounds[rounds.length - 1].messages.push(message);
     return rounds;
   }, []);
+}
+
+/**
+ * Reads an answer written as options, `A. CSV; C. JSON`, one option at a time, so a label that holds "; " itself still
+ * reads as one option.
+ *
+ * Returns:
+ *   The picked indexes, or undefined when the answer is in the user's own words.
+ */
+function readPicks(answer: string, options: QuestionOption[]): number[] | undefined {
+  const picks: number[] = [];
+  let at = 0;
+  while (at < answer.length) {
+    const index = answer.charCodeAt(at) - 65;
+    const written = `${String.fromCharCode(65 + index)}. ${options[index]?.label}`;
+    // Text that is not the next option, letter and label, makes the whole answer the user's own words.
+    if (!options[index] || !answer.startsWith(written, at)) return undefined;
+    picks.push(index);
+    at += written.length;
+    if (at === answer.length) return picks;
+    if (!answer.startsWith("; ", at)) return undefined;
+    at += 2;
+  }
+  return undefined;
 }
 
 /** Names the letter an option has in a list, by its label. */
