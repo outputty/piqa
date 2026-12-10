@@ -892,6 +892,33 @@ test("resting the pointer on a waiting question marks only the questions it stil
   assert.deepEqual(after, { marked: [] });
 });
 
+test("follow-ups that wait for their parent wait for it alone, not for each other, and a loop of waits is refused when asked", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which reader?" });
+  board.ask({ question: "Where does the call sit?", parent: "Q1", waitsFor: ["Q1"] });
+  board.ask({ question: "Does a param read too?", parent: "Q1", waitsFor: ["Q1"] });
+  board.ask({ question: "Ready to file?", waitsFor: ["Q1"] });
+
+  assert.deepEqual(
+    ["Q1a", "Q1b", "Q2"].map((code) => board.waitingOn(code)),
+    [["Q1"], ["Q1"], ["Q1", "Q1a", "Q1b"]],
+  );
+  board.finalize("Q1", "the kernel's");
+  assert.deepEqual(
+    ["Q1a", "Q1b"].map((code) => board.waitingOn(code)),
+    [[], []],
+  );
+  assert.deepEqual(board.dependentsOf("Q1a"), []);
+
+  assert.throws(
+    () => board.ask({ question: "Which table?", parent: "Q1", waitsFor: ["Q2"] }),
+    /Q1c would wait for itself: Q1c waits for Q2 waits for Q1c/,
+  );
+  assert.equal(board.ask({ question: "Which table?", parent: "Q1" }).code, "Q1c");
+  board.ask({ question: "Anything else?", waitsFor: "all" });
+  assert.throws(() => board.ask({ question: "Before the rest?", waitsFor: ["Q3"] }), /Q4 would wait for itself/);
+});
+
 test("a follow-up goes at most two levels below a top question", () => {
   const board = new QuestionBoard();
   board.ask({ question: "Where does the rebuild run?" });
