@@ -10,7 +10,7 @@
     "type": "git",
     "url": "git+https://github.com/outputty/piqa.git"
   },
-  "packageManager": "pnpm@11.12.0",
+  "packageManager": "pnpm@11.20.0",
   "homepage": "https://github.com/outputty/piqa#readme",
   "files": [
     "extensions",
