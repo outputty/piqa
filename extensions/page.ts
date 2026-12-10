@@ -424,8 +424,11 @@ const markdown = new Marked({
     code: ({ text, lang }: Tokens.Code) => {
       // The window draws a mermaid block as a diagram from its source.
       if (lang === "mermaid") return `<pre class="mermaid">${escapeHtml(text)}</pre>`;
-      const language = lang && hljs.getLanguage(lang) ? lang : undefined;
-      const body = language ? hljs.highlight(text, { language }).value : escapeHtml(text);
+      // A model often fences code without naming its language, so such a block's language is detected instead.
+      const body =
+        lang && hljs.getLanguage(lang)
+          ? hljs.highlight(text, { language: lang }).value
+          : hljs.highlightAuto(text).value;
       return `<pre><code class="hljs">${body}</code></pre>`;
     },
     link({ href, tokens }: Tokens.Link) {

@@ -1,5 +1,11 @@
 # @outputty/piqa
 
+## 0.3.1
+
+### Patch Changes
+
+- A code block whose fence names no language, or one highlight.js does not know, is highlighted as the language it detects, so every code block in a question, its options, a discussion or the summary shows highlighted.
+
 ## 0.3.0
 
 ### Minor Changes
