@@ -252,11 +252,13 @@ function Row({
       {inTree && item.delivery && (
         <span
           class={cx(
-            "delivery max-w-[45%] shrink-0 truncate text-xs",
+            "delivery shrink-0 text-xs whitespace-nowrap",
             item.delivery.startsWith("sent back") ? "text-warn" : "text-muted",
           )}
+          // The sidebar is narrow, so a long reason stays in the tooltip and the question's title keeps its room.
+          title={item.delivery}
         >
-          {item.delivery}
+          {item.delivery.split(":")[0]}
         </span>
       )}
       {item.thinking && <span class="text-muted">…</span>}

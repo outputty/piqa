@@ -454,13 +454,50 @@ export class QuestionBoard {
    */
   revise(code: string, revision: Revision): void {
     const question = this.get(code);
-    // An answered question was answered as it stood; the user undoes the answer before it can change.
-    if (question.status === "final") throw new Error(`${code} is answered; undo the answer before revising it`);
     const options = revision.options ?? question.options;
     requireLetters(options, revision.exclusive ?? question.exclusive);
     const changed = Object.keys(revision).filter((key) => revision[key as keyof Revision] !== undefined);
+    if (question.status === "final") this.requireAnswerKept(question, changed, options);
+    const picked = this.pickedOptions(code).map((index) => question.options[index].label);
     Object.assign(question, Object.fromEntries(changed.map((key) => [key, revision[key as keyof Revision]])));
+    // A kept pick may move to another letter, so the answer names it by its new one.
+    if (picked.length) question.answer = picked.map((label) => `${letterOf(options, label)}. ${label}`).join("; ");
     this.addMessage(code, { from: "agent", text: `revised: the ${changed.join(", ")}` });
+  }
+
+  /**
+   * Reads the options an answer picked from its letters, `A. CSV; C. JSON`.
+   *
+   * Returns:
+   *   Their indexes, or none for an open question or an answer in the user's own words.
+   */
+  pickedOptions(code: string): number[] {
+    const question = this.get(code);
+    if (question.status !== "final" || !question.answer) return [];
+    const parts = question.answer.split("; ").map((part) => /^([A-Z])\. (.*)$/.exec(part));
+    // An answer in the user's own words is not a list of options, even when it starts like one.
+    if (parts.some((part) => !part || question.options[part[1].charCodeAt(0) - 65]?.label !== part[2])) return [];
+    return parts.map((part) => part![1].charCodeAt(0) - 65);
+  }
+
+  /**
+   * Checks that a revision of an answered question keeps its answer true: the words it was answered to stay, and
+   * every option it picked is still offered.
+   *
+   * Raises:
+   *   Error: naming what the user must undo first.
+   */
+  private requireAnswerKept(question: Question, changed: string[], options: QuestionOption[]): void {
+    const reworded = changed.filter((key) => ["question", "description", "example"].includes(key));
+    // The answer was given to the question as worded; new words need a new answer.
+    if (reworded.length)
+      throw new Error(`${question.code} is answered; undo the answer before rewording its ${reworded.join(", ")}`);
+    const dropped = this.pickedOptions(question.code)
+      .map((index) => question.options[index].label)
+      .filter((label) => !options.some((option) => option.label === label));
+    // An answer that picks an option no longer offered would name nothing.
+    if (dropped.length)
+      throw new Error(`${question.code} is answered with ${dropped.join(", ")}; undo the answer before dropping it`);
   }
 
   /**
@@ -586,6 +623,11 @@ function splitRounds(thread: ThreadMessage[]): Round[] {
     rounds[rounds.length - 1].messages.push(message);
     return rounds;
   }, []);
+}
+
+/** Names the letter an option has in a list, by its label. */
+function letterOf(options: QuestionOption[], label: string): string {
+  return String.fromCharCode(65 + options.findIndex((option) => option.label === label));
 }
 
 /** Writes an answer into a question's thread, as the user's or as the agent's on the user's word. */

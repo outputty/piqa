@@ -275,7 +275,7 @@ function pageQuestion(board: QuestionBoard, question: Question, view: PageView):
     exclusive: (question.exclusive ?? []).map((group) => group.map((letter) => letter.charCodeAt(0) - 65)),
     answer: question.answer,
     notes: question.notes,
-    picked: pickedOptions(question),
+    picked: board.pickedOptions(question.code),
     thinking: view.thinking.has(question.code),
     exchanges: board.roundsOf(question.code).map((round) => ({
       at: round.messages[0].at,
@@ -283,15 +283,6 @@ function pageQuestion(board: QuestionBoard, question: Question, view: PageView):
       entries: round.messages.map(historyEntry),
     })),
   };
-}
-
-/** Reads the options an answer picked from its letters, `A. CSV; C. JSON`; an answer in the user's words picks none. */
-function pickedOptions(question: Question): number[] {
-  if (question.status !== "final" || !question.answer) return [];
-  const parts = question.answer.split("; ").map((part) => /^([A-Z])\. (.*)$/.exec(part));
-  // An answer in the user's own words is not a list of options, even when it starts like one.
-  if (parts.some((part) => !part || question.options[part[1].charCodeAt(0) - 65]?.label !== part[2])) return [];
-  return parts.map((part) => part![1].charCodeAt(0) - 65);
 }
 
 /** Describes a section's page, its preamble, context and discussion rendered to safe HTML. */

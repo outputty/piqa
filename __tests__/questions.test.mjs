@@ -361,7 +361,16 @@ test("several options can be picked when the question allows it, options in an e
   );
   board.finalize("Q1", board.choiceAnswer("Q1", [1]));
   assert.equal(board.get("Q1").answer, "B. JSON lines");
-  assert.throws(() => board.revise("Q1", { question: "x" }), /Q1 is answered; undo the answer before revising it/);
+  assert.throws(
+    () => board.revise("Q1", { question: "x" }),
+    /Q1 is answered; undo the answer before rewording its question/,
+  );
+  assert.throws(
+    () => board.revise("Q1", { options: [{ label: "CSV" }] }),
+    /Q1 is answered with JSON lines; undo the answer before dropping it/,
+  );
+  board.revise("Q1", { options: [{ label: "Avro" }, { label: "CSV" }, { label: "JSON lines" }] });
+  assert.equal(board.get("Q1").answer, "C. JSON lines");
 });
 
 test("hiding answered questions hides a section whose questions are all answered, and keeps an answered parent above an open follow-up", () => {
@@ -574,7 +583,12 @@ test("the window page folds every earlier round to its time and summary, keeps a
       folded: [...document.querySelectorAll(".exchange-head")].map((head) => head.textContent),
       open: [...document.querySelectorAll(".entry")].map((entry) => entry.textContent),
       checked: [...document.querySelectorAll("[data-pick]")].map((pick) => pick.checked),
-      diagrams: [...document.querySelectorAll(".diagram")].map((diagram) => diagram.getBoundingClientRect().height > 0),
+      diagrams: [...document.querySelectorAll(".diagram iframe")].map((frame) => [
+        frame.getAttribute("sandbox"),
+        frame.getBoundingClientRect().height > 0,
+        atob(frame.getAttribute("src").split(",")[1]).includes("<svg") &&
+          atob(frame.getAttribute("src").split(",")[1]).includes("bronze"),
+      ]),
     });
   }`);
   const unfolded = await run(`{
@@ -598,7 +612,11 @@ test("the window page folds every earlier round to its time and summary, keeps a
     ],
     open: ["▾You answeredB. Parquet\n"],
     checked: [false, true],
-    diagrams: [true, true],
+    // No allow-scripts: a script in a diagram never runs, inside its frame or out of it.
+    diagrams: [
+      ["allow-top-navigation-by-user-activation allow-popups", true, true],
+      ["allow-top-navigation-by-user-activation allow-popups", true, false],
+    ],
   });
   assert.deepEqual(unfolded, { entries: ["▾Youwhich is smaller?\n", "▾AgentParquet, by 4x.\n"] });
   assert.deepEqual(left, { rows: ["Q2"] });
@@ -1008,6 +1026,29 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       .at(-1).data;
     assert.equal(stored.sections[0].preamble, "We add a Parquet export.");
     assert.deepEqual([stored.summary.text, stored.summary.after], ["Export: Parquet.", "Export"]);
+  });
+
+  test("the question's agent adds the user's own choice as an option and picks it, also on an answered question", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool once: question 'Which export format?', options CSV and Parquet, not blocking. Then say only the code it returned.",
+    );
+    await pi.next(toolEnd("ask"));
+    await pi.next(settled);
+
+    pi.prompt("@Q1 = CSV");
+    await pi.next(settled);
+    pi.prompt("@Q1 Neither. Add JSON lines as an option and pick it for me, I agree.");
+    const thread = await pi.waitForThread("Q1", (message) => message.text.startsWith("answered for you: "));
+    pi.stop();
+
+    const texts = thread.map((message) => message.text);
+    assert.ok(texts.includes("revised: the options"), JSON.stringify(texts));
+    assert.match(
+      texts.find((text) => text.startsWith("answered for you: ")),
+      /^answered for you: C\. JSON lines/,
+    );
+    assert.ok(!texts.some((text) => text.startsWith("could not")), JSON.stringify(texts));
   });
 
   test("a line that starts with @Q1 goes to the question's agent, never to the session", async () => {

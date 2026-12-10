@@ -55,6 +55,8 @@ class QuestionSession {
   private readonly waiters = new Map<string, (answer: string) => void>();
   /** The rounds whose summary is being written, as `Q1:2`, so a save while one runs starts no second. */
   private readonly summarizing = new Set<string>();
+  /** The summaries run one after another, so a set with many closed rounds starts one pi at a time. */
+  private summaryQueue: Promise<void> = Promise.resolve();
   /** The question whose page is open in the window. */
   private active?: string;
   /** The section whose page is open in the window, in place of a question's. */
@@ -103,7 +105,7 @@ class QuestionSession {
       name: "ask",
       label: "Ask",
       description:
-        "Asks the user one question. It returns at once with the question's code, and the final answer arrives later as a message; with blocking: true it waits for the final answer and returns it.",
+        "Asks the user one question. It returns at once with the question's code, and the answer arrives later as a message once it and its follow-ups are answered; with blocking: true it waits for the final answer and returns it.",
       promptSnippet: "Ask the user a question without stopping your work",
       promptGuidelines: [
         "Keep question to one short sentence, the page's title, and put what it is about and why it is asked in description.",
@@ -696,7 +698,8 @@ class QuestionSession {
     this.summarizing.add(key);
     const available = ctx.modelRegistry.getAvailable().map((model) => `${model.provider}/${model.id}`);
     const session = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-    summarizeRound(messages, { cwd: ctx.cwd, model: summaryModel(available, session) })
+    this.summaryQueue = this.summaryQueue
+      .then(() => summarizeRound(messages, { cwd: ctx.cwd, model: summaryModel(available, session) }))
       .then((summary) => {
         this.summarizing.delete(key);
         if (code === SUMMARY_KEY) this.board.summarizeSteer(round, summary);
@@ -936,7 +939,7 @@ class QuestionSession {
     const before = question.answer + (question.notes ? ` - ${question.notes}` : "");
     const dependents = this.board.dependentsOf(code);
     this.board.replace(code, answer, notes, by);
-    this.reopenDependents(code, dependents);
+    this.reopenDependents(code, dependents, "changed");
     this.save();
     // A held answer never reached the session, so the new one simply waits in its place.
     if (question.delivery === "held") return;
@@ -971,9 +974,9 @@ class QuestionSession {
   }
 
   /** Reopens the answered questions that waited for a question that is open again. */
-  private reopenDependents(code: string, dependents: string[]): void {
+  private reopenDependents(code: string, dependents: string[], what = "reopened"): void {
     // An answer given while this one stood may no longer hold, so the questions that waited for it open again too.
-    for (const dependent of dependents) this.board.reopen(dependent, `waits for ${code}, which was reopened`);
+    for (const dependent of dependents) this.board.reopen(dependent, `waits for ${code}, which was ${what}`);
   }
 
   /** Wakes the session with an undone answer, to correct what was built on it. */
