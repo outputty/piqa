@@ -149,6 +149,20 @@ export interface PageTicket {
 }
 
 /** The executive summary's page: the tickets the session will file, or has, and the user's steering. */
+/**
+ * One round of any discussion in the session, as the summary page lists it: a question's, a section's, or the summary's
+ * own steering.
+ */
+export interface PageDiscussion {
+  /** Where the round was held, which a click on its row opens. */
+  place: { code: string } | { section: string } | { summary: true };
+  /** The question's code, the section's name, or `Summary`, which the row starts with. */
+  label: string;
+  /** The round's place among its owner's rounds, from 0, so a click unfolds that round. */
+  index: number;
+  exchange: PageExchange;
+}
+
 export interface PageSummaryPage {
   /** The reply that closed the session's latest turn, rendered to safe HTML, and when it was written. */
   reply?: { html: string; at: string };
@@ -157,7 +171,8 @@ export interface PageSummaryPage {
   html?: string;
   at?: string;
   after?: string;
-  exchanges: PageExchange[];
+  /** Every round of every discussion in the session, the newest first. */
+  discussions: PageDiscussion[];
 }
 
 /** Everything the window draws, as the JSON its `render` function takes. */
@@ -348,12 +363,50 @@ function summaryPage(board: QuestionBoard, reply: SessionReply | undefined): Pag
     html: summary.text ? renderMarkdown(summary.text) : undefined,
     at: summary.at,
     after: summary.after,
-    exchanges: board.summaryRounds().map((round) => ({
-      at: round.messages[0].at,
-      summary: round.messages[0].summary,
-      entries: round.messages.map((message) => historyEntry(message, summary.thread)),
-    })),
+    discussions: discussionsOf(board),
   };
+}
+
+/**
+ * Lists every round of every discussion, the questions', the sections' and the summary's steering, the newest first;
+ * rounds opened at the same moment keep the later one first.
+ */
+function discussionsOf(board: QuestionBoard): PageDiscussion[] {
+  const summary = board.getSummary();
+  const held = [
+    ...board.tree().map(({ question }) => ({
+      place: { code: question.code },
+      label: question.code,
+      rounds: board.roundsOf(question.code),
+      thread: question.thread,
+    })),
+    ...board.sectionSnapshot().map((section) => ({
+      place: { section: section.name },
+      label: section.name,
+      rounds: board.sectionRounds(section.name),
+      thread: section.thread,
+    })),
+    { place: { summary: true as const }, label: "Summary", rounds: board.summaryRounds(), thread: summary.thread },
+  ];
+  return held
+    .flatMap(({ place, label, rounds, thread }) =>
+      rounds.map((round, index) => ({
+        place,
+        label,
+        index,
+        exchange: {
+          at: round.messages[0].at,
+          summary: round.messages[0].summary,
+          entries: round.messages.map((message) => historyEntry(message, thread)),
+        },
+      })),
+    )
+    .map((discussion, position) => ({ discussion, position }))
+    .sort(
+      (a, b) =>
+        (b.discussion.exchange.at ?? "").localeCompare(a.discussion.exchange.at ?? "") || b.position - a.position,
+    )
+    .map(({ discussion }) => discussion);
 }
 
 /**

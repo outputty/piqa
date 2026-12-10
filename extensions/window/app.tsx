@@ -3,6 +3,7 @@ import { render, type ComponentChildren } from "preact";
 import { useEffect, useReducer, useRef } from "preact/hooks";
 import type {
   Breadcrumb,
+  PageDiscussion,
   PageExchange,
   PageMessage,
   PageMessageEntry,
@@ -35,6 +36,8 @@ const ui = {
   folded: new Set<string>(),
   collapsed: new Set<string>(),
   unfoldedRounds: new Set<string>(),
+  /** The round a click on the summary's discussion list opened, by its owner and index, scrolled into view once drawn. */
+  roundToShow: undefined as string | undefined,
   /** The choices checked so far in an offer that takes several, by its owner and thread index. */
   choicePicks: new Map<string, Set<string>>(),
   /** The waiting question the pointer rests on, whose unanswered questions are marked. */
@@ -383,18 +386,14 @@ function SummaryPage({ summary }: { summary: PageSummaryPage }) {
             <TicketCard key={ticket.title} ticket={ticket} />
           ))}
           {summary.html && <Markdown html={summary.html} />}
-          <Part title="Steering">
-            {summary.exchanges.length === 0 && (
-              <p class="text-muted">Nothing steered yet: tell the session below what to change across the solution.</p>
+          <Part title="Discussion">
+            {summary.discussions.length === 0 && (
+              <p class="text-muted">
+                No discussion yet: ask about a question, or tell the session below what to change across the solution.
+              </p>
             )}
-            {summary.exchanges.map((exchange, index) => (
-              <Exchange
-                key={index}
-                owner={key}
-                exchange={exchange}
-                index={index}
-                isLatest={index === summary.exchanges.length - 1}
-              />
+            {summary.discussions.map((discussion) => (
+              <DiscussionRow key={discussion.label + ":" + discussion.index} discussion={discussion} summaryKey={key} />
             ))}
           </Part>
         </article>
@@ -568,6 +567,42 @@ const Answered = ({ question }: { question: PageQuestion }) => (
   </div>
 );
 
+// One round of the session's discussions on the summary page, as its question's code, time and summary, like a folded
+// round on a question's page. A click opens the round where it was held, unfolded and scrolled into view; a round of
+// the summary's own steering unfolds in place.
+function DiscussionRow({ discussion, summaryKey }: { discussion: PageDiscussion; summaryKey: string }) {
+  const { place, exchange, index } = discussion;
+  const owner = "code" in place ? place.code : "section" in place ? "§" + place.section : summaryKey;
+  const key = owner + ":" + index;
+  const isOpen = "summary" in place && ui.unfoldedRounds.has(key);
+  const open = () => {
+    if ("summary" in place) return toggle(ui.unfoldedRounds, key);
+    ui.unfoldedRounds.add(key);
+    ui.roundToShow = key;
+    if ("code" in place) return send({ action: "open", code: place.code });
+    send({ action: "openSection", name: place.section });
+  };
+  return (
+    <div class={cx("discussion my-1.5", isOpen && "open")} data-discussion={key}>
+      <div
+        class="discussion-head grid cursor-pointer grid-cols-[max-content_max-content_1fr] items-baseline gap-x-2 text-sm text-muted select-none hover:text-fg"
+        onClick={open}
+      >
+        <span class="font-semibold text-fg">{discussion.label}</span>
+        <span class="whitespace-nowrap tabular-nums">{exchange.at ? clock(exchange.at) : ""}</span>
+        <span class="whitespace-pre-line">{exchange.summary ?? fallbackSummary(exchange)}</span>
+      </div>
+      {isOpen && (
+        <div class="pl-3">
+          {exchange.entries.map((entry, at) => (
+            <Entry key={at} owner={owner} entry={entry} index={index + "." + at} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Every round but the latest folds to one line, its time and summary, so the page shows the latest exchange first; a
 // click unfolds it to its entries.
 function Exchange({
@@ -583,12 +618,24 @@ function Exchange({
 }) {
   const key = owner + ":" + index;
   const isOpen = isLatest || ui.unfoldedRounds.has(key);
+  const round = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // A round opened from the summary's discussion list is scrolled into view once, when its page first draws it.
+    if (ui.roundToShow !== key) return;
+    ui.roundToShow = undefined;
+    round.current?.scrollIntoView({ block: "start" });
+  });
   const entries = exchange.entries.map((entry, at) => (
     <Entry key={at} owner={owner} entry={entry} index={index + "." + at} />
   ));
-  if (isLatest) return <>{entries}</>;
+  if (isLatest)
+    return (
+      <div ref={round} data-round={index}>
+        {entries}
+      </div>
+    );
   return (
-    <div class={cx("exchange my-1.5", isOpen && "open")} data-exchange={index}>
+    <div ref={round} class={cx("exchange my-1.5", isOpen && "open")} data-exchange={index}>
       <div
         class="exchange-head grid cursor-pointer grid-cols-[0.75rem_max-content_1fr] items-baseline gap-x-2 text-sm text-muted select-none hover:text-fg"
         onClick={() => toggle(ui.unfoldedRounds, key)}
