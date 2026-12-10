@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { QUESTION_AGENT_ENV } from "./agent.ts";
 import type { ThreadMessage } from "./board.ts";
+import { newestOfFamily } from "./models.ts";
 
 /** The words a summary asks for; the window shows a summary whole, never cut. */
 export const SUMMARY_WORDS = 15;
@@ -72,8 +73,5 @@ function summaryLines(output: string): string {
  *   // "claude-bridge/claude-haiku-5-5"
  */
 export function summaryModel(available: string[], session: string | undefined): string | undefined {
-  const haikus = available.filter((model) => /haiku/i.test(model)).sort();
-  const provider = session?.split("/")[0];
-  const own = haikus.filter((model) => model.startsWith(provider + "/"));
-  return own.at(-1) ?? haikus.at(-1) ?? session;
+  return newestOfFamily(/haiku/i, available, session);
 }

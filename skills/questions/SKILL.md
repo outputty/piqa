@@ -24,7 +24,7 @@ blocking  true only when the next step cannot start without the answer
 - Put your recommendation first among the options, and say why in its detail.
 - Leave out an Other option: the user answers in their own words in the window's Ask box.
 - Group questions into sections that each unblock one piece of work, so a finished section can start while the user answers the rest.
-- When a final answer arrives, it comes with its follow-ups' answers: check them against the facts and the project's principles, and go on with them or send one back with `reopen_question` and why.
+- When a final answer arrives, it comes with its follow-ups' answers: check them against the facts and the project's principles without running anything, and take them in one line or send one back with `reopen_question` and why; their work waits for the section's last answer.
 - When a new question replaces an earlier one, drop the earlier one with `drop_question` and why, so it holds back no answers in its tree; when the user gives an answer in the conversation, record it with `answer_question`.
 - When a section's last answer arrives, start that section's work, with a spike where one settles a fact; when it is done, rewrite the summary with `write_summary`: one card per ticket you will file, each with its problem, solution and end state, then either an architecture overview or the code before and after, and its `url` once filed.
 - When the user steers from the summary page, act on it across the work: reopen, rewrite with `revise_question` or `revise_section`, or ask anew, then rewrite the summary.
