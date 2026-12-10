@@ -9,6 +9,12 @@ export interface ThreadMessage {
   at?: string;
   /** On the message that opens a round: the round in at most 15 words, once it is written. */
   summary?: string;
+  /** Choices the agent offered under this message, which the user clicks in place of typing. */
+  choices?: string[];
+  /** Whether the user may pick several of the choices. */
+  multiple?: boolean;
+  /** The choices the user picked, once they did; the choices lock then. */
+  picked?: string[];
 }
 
 /** One choice the asking session offers, shown in the window as it was asked. */
@@ -330,6 +336,27 @@ export class QuestionBoard {
   /** Adds a line to a question's thread, stamped with the time it was said. */
   addMessage(code: string, message: ThreadMessage): void {
     this.get(code).thread.push({ ...message, at: message.at ?? new Date().toISOString() });
+  }
+
+  /**
+   * Records the user's pick among the choices an agent offered in a thread, so they lock and the pick can go on as the
+   * user's reply.
+   *
+   * Raises:
+   *   Error: when the message offers no choices, they are already picked, or a pick is not among them.
+   */
+  pickChoice(thread: ThreadMessage[], index: number, picks: string[]): void {
+    const offer = thread[index];
+    // A pick names an offer the window drew; anything else is a stale page.
+    if (!offer?.choices) throw new Error("that message offers no choices");
+    // An offer takes one pick; a change of mind is a new message to the agent.
+    if (offer.picked) throw new Error(`already picked: ${offer.picked.join(", ")}`);
+    // A pick outside the offer would send the agent something it never offered.
+    if (picks.length === 0 || picks.some((pick) => !offer.choices!.includes(pick)))
+      throw new Error(`pick one of: ${offer.choices.join(", ")}`);
+    // One-pick offers take a single choice.
+    if (picks.length > 1 && !offer.multiple) throw new Error("this offer takes one choice");
+    offer.picked = picks;
   }
 
   /** Records the short summary of one round, on the message that opens it. */

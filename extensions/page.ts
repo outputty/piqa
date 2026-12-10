@@ -103,6 +103,13 @@ export interface PageExchange {
 
 /** One entry of a question's history, labelled by who said it and what it was. */
 export interface PageMessageEntry {
+  /** Where the message sits in its thread, so a pick among its choices names it. */
+  index: number;
+  /** Choices the agent offered under it, drawn as buttons, or checkboxes when several may be picked. */
+  choices?: string[];
+  multiple?: boolean;
+  /** The choices the user picked, which lock the offer. */
+  picked?: string[];
   from: "user" | "agent" | "session";
   /** `You`, `You answered`, `You undid`, `Agent` or `Session reopened`. */
   title: string;
@@ -154,6 +161,7 @@ export type PageMessage =
   | { action: "chat"; code: string; text: string }
   | { action: "openSection"; name: string }
   | { action: "chatSection"; name: string; text: string }
+  | { action: "choose"; code?: string; section?: string; index: number; picks: string[] }
   | { action: "openSummary" }
   | { action: "steer"; text: string };
 
@@ -283,7 +291,7 @@ function pageQuestion(board: QuestionBoard, question: Question, view: PageView):
     exchanges: board.roundsOf(question.code).map((round) => ({
       at: round.messages[0].at,
       summary: round.messages[0].summary,
-      entries: round.messages.map(historyEntry),
+      entries: round.messages.map((message) => historyEntry(message, question.thread)),
     })),
   };
 }
@@ -300,7 +308,7 @@ function sectionPage(board: QuestionBoard, name: string, view: PageView): PageSe
     exchanges: board.sectionRounds(name).map((round) => ({
       at: round.messages[0].at,
       summary: round.messages[0].summary,
-      entries: round.messages.map(historyEntry),
+      entries: round.messages.map((message) => historyEntry(message, section.thread)),
     })),
   };
 }
@@ -315,7 +323,7 @@ function summaryPage(board: QuestionBoard): PageSummaryPage {
     exchanges: board.summaryRounds().map((round) => ({
       at: round.messages[0].at,
       summary: round.messages[0].summary,
-      entries: round.messages.map(historyEntry),
+      entries: round.messages.map((message) => historyEntry(message, summary.thread)),
     })),
   };
 }
@@ -348,11 +356,21 @@ const ENTRY_KINDS = [
 ];
 
 /** Labels one message of a thread by who said it and what it was, its words rendered to safe HTML. */
-function historyEntry(message: ThreadMessage): PageMessageEntry {
+function historyEntry(message: ThreadMessage, thread: ThreadMessage[]): PageMessageEntry {
   const kind = ENTRY_KINDS.find((entry) => message.text.startsWith(entry.prefix));
   const text = kind ? message.text.slice(kind.prefix.length) : message.text;
-  const title = kind?.title ?? { user: "You", agent: "Agent", session: "Session" }[message.from];
-  return { from: message.from, title, html: renderMarkdown(text) };
+  const title = message.choices
+    ? "Agent asks"
+    : (kind?.title ?? { user: "You", agent: "Agent", session: "Session" }[message.from]);
+  return {
+    from: message.from,
+    title,
+    html: renderMarkdown(text),
+    index: thread.indexOf(message),
+    choices: message.choices,
+    multiple: message.multiple,
+    picked: message.picked,
+  };
 }
 
 const markdown = new Marked({

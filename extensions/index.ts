@@ -6,7 +6,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
-import { QuestionAgent, QUESTION_AGENT_ENV, type AgentAnswer } from "./agent.ts";
+import { QuestionAgent, QUESTION_AGENT_ENV, type AgentAnswer, type ChoiceOffer } from "./agent.ts";
 import {
   DEFAULT_SECTION,
   QuestionBoard,
@@ -434,6 +434,10 @@ class QuestionSession {
       onError: (message) => this.fail(code, message),
       onRevise: (revision) => this.revise(code, revision),
       onAnswer: (answer) => this.answerFor(code, answer),
+      onOfferChoices: (offer) => {
+        this.board.addMessage(code, offerMessage(offer));
+        this.save();
+      },
     });
     this.agents.set(code, agent);
     return agent;
@@ -524,6 +528,10 @@ class QuestionSession {
         this.save();
       },
       onAnswer: () => {},
+      onOfferChoices: (offer) => {
+        this.board.addSectionMessage(name, offerMessage(offer));
+        this.save();
+      },
     });
     this.agents.set(key, agent);
     return agent;
@@ -554,7 +562,7 @@ class QuestionSession {
       return `${question.code}${question.parent ? ` (follows ${question.parent})` : ""}: ${question.question} [${state}]${options.length ? " - options " + options.join(", ") : ""}`;
     });
     return [
-      `You are the agent for section ${name}, a group of questions a pi session asked the user while it keeps working. Help the user understand the section: answer what they ask, explain its context, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user asks to expand or correct the section's context, rewrite its preamble with revise_section. When they ask to change one of its questions, rewrite it with revise_question and its code; only open questions in this section can change.`,
+      `You are the agent for section ${name}, a group of questions a pi session asked the user while it keeps working. Help the user understand the section: answer what they ask, explain its context, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user asks to expand or correct the section's context, rewrite its preamble with revise_section. When they ask to change one of its questions, rewrite it with revise_question and its code; only open questions in this section can change. When you put a question to them whose reply would be a pick, such as yes or no or one of a few, offer it with offer_choices rather than asking them to type; answer their own questions in words.`,
       ...(section.preamble ? [`The section's preamble: ${section.preamble}`] : []),
       `Its questions:\n${questions.join("\n")}`,
       `What the asking session was doing:\n${this.sessionContext(ctx)}`,
@@ -677,7 +685,7 @@ class QuestionSession {
   private brief(question: Question, text: string, ctx: ExtensionContext): string {
     const parent = question.parent ? this.board.get(question.parent) : undefined;
     return [
-      `You are the agent for question ${question.code}, asked by a pi session that keeps working while the user decides. Help the user decide: answer what they ask about this question, show examples, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user's clarifying questions show that the question, its example or its options are unclear, incomplete or wrong, rewrite them with revise_question, deleting wrong options; the user is reading the question and sees the revision at once. When the user's message states their choice, answer the question for them with answer_question; when their choice matches no option, offer to add it as a new option and answer once they agree.${question.status === "final" ? ` It is answered: ${question.answer}${question.notes ? " - " + question.notes : ""}; answer_question replaces that answer.` : ""}`,
+      `You are the agent for question ${question.code}, asked by a pi session that keeps working while the user decides. Help the user decide: answer what they ask about this question, show examples, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user's clarifying questions show that the question, its example or its options are unclear, incomplete or wrong, rewrite them with revise_question, deleting wrong options; the user is reading the question and sees the revision at once. When the user's message states their choice, answer the question for them with answer_question; when their choice matches no option, offer to add it as a new option and answer once they agree. When you put a question to them whose reply would be a pick, such as yes or no or one of a few, offer it with offer_choices rather than asking them to type; answer their own questions in words.${question.status === "final" ? ` It is answered: ${question.answer}${question.notes ? " - " + question.notes : ""}; answer_question replaces that answer.` : ""}`,
       `Question ${question.code}: ${question.question}`,
       ...(question.description ? [`About it: ${question.description}`] : []),
       ...(question.example ? [`Example: ${question.example}`] : []),
@@ -997,10 +1005,28 @@ class QuestionSession {
     if (message.action === "openSection") return this.openSection(message.name);
     if (message.action === "chatSection") return this.sendToSection(message.name, message.text);
     if (message.action === "openSummary") return this.openSummary();
+    if (message.action === "choose") return this.choose(message);
     if (message.action === "steer") return this.steer(message.text);
     this.board.requireAnswerable(message.code);
     if (message.own !== undefined) return this.answer(message.code, this.ownAnswer("= " + message.own), message.notes);
     this.answer(message.code, this.board.choiceAnswer(message.code, message.options ?? []), message.notes);
+  }
+
+  /**
+   * Takes the user's click on an agent's choices as their reply: the offer locks with the pick, and the pick goes to
+   * the agent that offered it, as if typed in the Ask box.
+   */
+  private choose(message: Extract<PageMessage, { action: "choose" }>): void {
+    const text = message.picks.join(", ");
+    if (message.section !== undefined) {
+      this.board.pickChoice(this.board.sectionOf(message.section).thread, message.index, message.picks);
+      return this.sendToSection(message.section, text);
+    }
+    const code = message.code ?? "";
+    this.board.requireAnswerable(code);
+    this.board.pickChoice(this.board.get(code).thread, message.index, message.picks);
+    // Straight to the agent: a pick such as "B" must not read as an answer by option letter.
+    this.send(code, text);
   }
 
   /** Opens a section's page in the window. */
@@ -1121,6 +1147,11 @@ class QuestionSession {
     if (!this.ctx) throw new Error("questions: no session context yet");
     return this.ctx;
   }
+}
+
+/** Writes the choices an agent offered as a message of its thread, its prompt as the words. */
+function offerMessage(offer: ChoiceOffer): ThreadMessage {
+  return { from: "agent", text: offer.prompt, choices: offer.choices, multiple: offer.multiple };
 }
 
 /** Reads the text of a message's content, a string or a list of blocks. */

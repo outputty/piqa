@@ -21,8 +21,17 @@ export interface QuestionAgentOptions {
   onRevise: (revision: Revision & { code?: string }) => void;
   /** Called with each new preamble a section's agent writes with `revise_section`. */
   onReviseSection?: (preamble: string) => void;
+  /** Called with each set of choices the agent offers the user with `offer_choices`. */
+  onOfferChoices?: (offer: ChoiceOffer) => void;
   /** Called when the agent answers its question for the user with `answer_question`. */
   onAnswer: (answer: AgentAnswer) => void;
+}
+
+/** Choices an agent offers the user under its reply, which the window shows as buttons or checkboxes. */
+export interface ChoiceOffer {
+  prompt: string;
+  choices: string[];
+  multiple?: boolean;
 }
 
 /** The answer a question's agent gives for the user: option letters or the user's own words, and their notes. */
@@ -102,7 +111,7 @@ export class QuestionAgent {
       error?: string;
       message?: { role?: string; content?: { type: string; text?: string }[] };
       toolName?: string;
-      args?: Revision & AgentAnswer & { code?: string; preamble?: string };
+      args?: Revision & AgentAnswer & Partial<ChoiceOffer> & { code?: string; preamble?: string };
     };
     try {
       record = JSON.parse(line);
@@ -118,6 +127,12 @@ export class QuestionAgent {
       this.options.onRevise(record.args);
     if (record.type === "tool_execution_start" && record.toolName === "answer_question" && record.args)
       this.options.onAnswer(record.args);
+    if (record.type === "tool_execution_start" && record.toolName === "offer_choices" && record.args?.prompt)
+      this.options.onOfferChoices?.({
+        prompt: record.args.prompt,
+        choices: record.args.choices ?? [],
+        multiple: record.args.multiple,
+      });
     if (record.type === "tool_execution_start" && record.toolName === "revise_section" && record.args?.preamble)
       this.options.onReviseSection?.(record.args.preamble);
     if (record.type === "agent_settled") this.finishReply();

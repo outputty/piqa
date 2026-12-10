@@ -34,6 +34,8 @@ const ui = {
   folded: new Set<string>(),
   collapsed: new Set<string>(),
   unfoldedRounds: new Set<string>(),
+  /** The choices checked so far in an offer that takes several, by its owner and thread index. */
+  choicePicks: new Map<string, Set<string>>(),
   /** The waiting question the pointer rests on, whose unanswered questions are marked. */
   hovered: undefined as string | undefined,
   askHeight: 60,
@@ -546,6 +548,49 @@ function Entry({ owner, entry, index }: { owner: string; entry: PageMessageEntry
         <span>{entry.title}</span>
       </div>
       {isOpen && <Markdown html={entry.html} />}
+      {isOpen && entry.choices && <Choices owner={owner} entry={entry} />}
+    </div>
+  );
+}
+
+// Choices an agent offered under its message: a click on one sends it as the user's reply; when several may be picked,
+// checkboxes collect them and Send sends them. A picked offer stays as it was answered and takes no second pick.
+function Choices({ owner, entry }: { owner: string; entry: PageMessageEntry }) {
+  const key = owner + "#" + entry.index;
+  const checked = ui.choicePicks.get(key) ?? new Set<string>();
+  const where = owner.startsWith("§") ? { section: owner.slice(1) } : { code: owner };
+  const choose = (picks: string[]) => send({ action: "choose", ...where, index: entry.index, picks });
+  const isPicked = (choice: string) => (entry.picked ? entry.picked.includes(choice) : checked.has(choice));
+  return (
+    <div class="choices mt-2 flex flex-wrap items-center gap-2" data-choices={entry.index}>
+      {entry.choices!.map((choice) => (
+        <button
+          class={cx(
+            "choice rounded-md border px-3 py-1 text-sm",
+            isPicked(choice) ? "picked border-accent bg-accent text-page" : "border-line hover:bg-panel",
+            entry.picked && !isPicked(choice) && "opacity-45",
+          )}
+          disabled={!!entry.picked}
+          data-choice={choice}
+          onClick={() => {
+            if (!entry.multiple) return choose([choice]);
+            if (!ui.choicePicks.has(key)) ui.choicePicks.set(key, new Set());
+            toggle(ui.choicePicks.get(key)!, choice);
+          }}
+        >
+          {entry.multiple && (isPicked(choice) ? "☑ " : "☐ ")}
+          {choice}
+        </button>
+      ))}
+      {entry.multiple && !entry.picked && (
+        <button
+          class="send rounded-md border border-accent px-3 py-1 text-sm text-accent disabled:opacity-45"
+          disabled={checked.size === 0}
+          onClick={() => choose(entry.choices!.filter((choice) => checked.has(choice)))}
+        >
+          Send
+        </button>
+      )}
     </div>
   );
 }

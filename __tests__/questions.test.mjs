@@ -771,6 +771,64 @@ test("the window page opens the summary from the top of the sidebar, shows when 
   assert.deepEqual(steer, { action: "steer", text: "use snappy everywhere" });
 });
 
+test("the window page draws an agent's choices as buttons, sends a click as the user's pick, collects several before Send, and locks a picked offer", async (t) => {
+  const html = pageHtml();
+  const board = new QuestionBoard();
+  board.ask({ question: "Which export format?", options: [{ label: "CSV" }, { label: "Parquet" }] });
+  board.addMessage("Q1", { from: "user", text: "there might be a third option, JSON lines" });
+  board.addMessage("Q1", { from: "agent", text: "Add JSON lines as option C and pick it?", choices: ["Yes", "No"] });
+  board.addMessage("Q1", {
+    from: "agent",
+    text: "Which should it also keep?",
+    choices: ["header row", "tenant column", "row count"],
+    multiple: true,
+  });
+  const win = open(html, { hidden: true, width: 800, height: 600 });
+  // A failed step must still close the window, or its process keeps the test run alive.
+  t.after(() => win.close());
+  await new Promise((resolve) => win.on("ready", resolve));
+  const nextMessage = () => new Promise((resolve) => win.once("message", resolve));
+  const run = async (js) => {
+    const message = nextMessage();
+    win.send(
+      `(async () => { const tick = () => new Promise((resolve) => setTimeout(resolve, 20)); ${js} })().catch((error) => glimpse.send({ error: String(error) }))`,
+    );
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`no answer to: ${js.slice(0, 80)}`)), 5000),
+    );
+    return Promise.race([message, timeout]);
+  };
+
+  win.send(`render(${JSON.stringify(pageState(board, view({ active: "Q1" })))})`);
+  const yes = await run(`await tick(); document.querySelector('[data-choices="1"] [data-choice="Yes"]').click()`);
+  const several = await run(`{
+    document.querySelector('[data-choices="2"] [data-choice="header row"]').click();
+    await tick();
+    document.querySelector('[data-choices="2"] [data-choice="row count"]').click();
+    await tick();
+    document.querySelector('[data-choices="2"] .send').click();
+  }`);
+  board.pickChoice(board.get("Q1").thread, 1, ["Yes"]);
+  win.send(`render(${JSON.stringify(pageState(board, view({ active: "Q1" })))})`);
+  const locked = await run(`{
+    await tick();
+    glimpse.send({
+      title: document.querySelector('[data-choices="1"]').closest(".entry").querySelector(".entry-head").textContent,
+      buttons: [...document.querySelectorAll('[data-choices="1"] .choice')].map((button) => [button.textContent, button.disabled, button.classList.contains("picked")]),
+    });
+  }`);
+
+  assert.deepEqual(yes, { action: "choose", code: "Q1", index: 1, picks: ["Yes"] });
+  assert.deepEqual(several, { action: "choose", code: "Q1", index: 2, picks: ["header row", "row count"] });
+  assert.deepEqual(locked, {
+    title: "▾Agent asks",
+    buttons: [
+      ["Yes", true, true],
+      ["No", true, false],
+    ],
+  });
+});
+
 test("the window page lays a question out as a report, its lead and example with no heading, each option as a subsection and then the discussion, and keeps an excluded option from being picked", async (t) => {
   const html = pageHtml();
   const board = new QuestionBoard();
@@ -974,6 +1032,37 @@ test("an answer picks its options even when a label holds a semicolon, so the pa
   assert.deepEqual(
     ["Q1", "Q2", "Q3"].map((code) => pageState(board, view({ active: code })).page.picked),
     [[0], [0, 1], []],
+  );
+});
+
+test("an agent's choices show under its message as Agent asks, take one pick or several, and lock once picked", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which export format?", options: [{ label: "CSV" }, { label: "Parquet" }] });
+  board.addMessage("Q1", { from: "user", text: "there might be a third option, JSON lines" });
+  board.addMessage("Q1", { from: "agent", text: "Add JSON lines as option C and pick it?", choices: ["Yes", "No"] });
+  board.addMessage("Q1", {
+    from: "agent",
+    text: "Which should it also keep?",
+    choices: ["header row", "tenant column"],
+    multiple: true,
+  });
+  const thread = board.get("Q1").thread;
+
+  assert.throws(() => board.pickChoice(thread, 0, ["Yes"]), /that message offers no choices/);
+  assert.throws(() => board.pickChoice(thread, 1, ["Maybe"]), /pick one of: Yes, No/);
+  assert.throws(() => board.pickChoice(thread, 1, ["Yes", "No"]), /this offer takes one choice/);
+  board.pickChoice(thread, 1, ["Yes"]);
+  assert.throws(() => board.pickChoice(thread, 1, ["No"]), /already picked: Yes/);
+  board.pickChoice(thread, 2, ["header row", "tenant column"]);
+
+  const entries = pageState(board, view({ active: "Q1" })).page.exchanges.at(-1).entries;
+  assert.deepEqual(
+    entries.map((entry) => [entry.title, entry.index, entry.choices, entry.multiple, entry.picked]),
+    [
+      ["You", 0, undefined, undefined, undefined],
+      ["Agent asks", 1, ["Yes", "No"], undefined, ["Yes"]],
+      ["Agent asks", 2, ["header row", "tenant column"], true, ["header row", "tenant column"]],
+    ],
   );
 });
 
@@ -1219,6 +1308,24 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       pi.records.filter((record) => record.type === "message_end" && record.message.role === "custom").length,
       0,
     );
+  });
+
+  test("the question's agent offers a yes or no choice when the user's reply would be a pick, and the window gets it", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool once: question 'Which export format?', options CSV and Parquet, not blocking. Then say only the code it returned.",
+    );
+    await pi.next(toolEnd("ask"));
+    await pi.next(settled);
+
+    pi.prompt("@Q1 There might be a third option, JSON lines, and I think I'd prefer it.");
+    const thread = await pi.waitForThread("Q1", (message) => Array.isArray(message.choices));
+    pi.stop();
+
+    const offer = thread.find((message) => Array.isArray(message.choices));
+    assert.equal(offer.from, "agent");
+    assert.ok(offer.choices.length >= 2 && offer.choices.length <= 5, JSON.stringify(offer.choices));
+    assert.ok(!thread.some((message) => /^answered for you: /.test(message.text)), "it asked before acting");
   });
 
   test("a line that starts with @Q1 goes to the question's agent, never to the session", async () => {
