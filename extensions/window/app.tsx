@@ -373,6 +373,12 @@ function SummaryPage({ summary }: { summary: PageSummaryPage }) {
               ? "Updated " + clock(summary.at) + (summary.after ? " after " + summary.after : "")
               : "The session lists the tickets it will file here, from your answers, as they reach it."}
           </p>
+          {summary.reply && (
+            <section class="latest-reply mb-8 border-b border-line pb-6">
+              <p class="reply-at mb-2 text-sm text-muted">The session's latest reply · {clock(summary.reply.at)}</p>
+              <Markdown html={summary.reply.html} />
+            </section>
+          )}
           {summary.tickets.map((ticket) => (
             <TicketCard key={ticket.title} ticket={ticket} />
           ))}

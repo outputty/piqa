@@ -1,5 +1,11 @@
 # @outputty/piqa
 
+## 0.5.0
+
+### Minor Changes
+
+- 0ccf6aa: The summary page opens with the reply that closed the session's latest turn, its executive summary and recap included, rendered as markdown with the time it was written, and redraws when the session ends a turn.
+
 ## 0.4.1
 
 ### Patch Changes

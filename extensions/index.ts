@@ -23,6 +23,7 @@ import {
 } from "./board.ts";
 import type { PageMessage, pageState } from "./page.ts";
 import { readAddressed, readOptionAnswer, statusLine, type WindowState } from "./panel.ts";
+import { latestReply, messageText } from "./reply.ts";
 import { describeRecord, QuestionStore, type QuestionRecord } from "./store.ts";
 import { summarizeRound, summaryModel } from "./summary.ts";
 import type { QuestionWindow } from "./window.ts";
@@ -89,6 +90,8 @@ class QuestionSession {
   register(): void {
     this.pi.on("session_start", async (_event, ctx) => this.restore(ctx));
     this.pi.on("session_tree", async (_event, ctx) => this.restore(ctx));
+    // The summary page opens with the reply that closed the latest turn, so a finished turn redraws an open window.
+    this.pi.on("agent_end", async () => this.refresh());
     this.pi.on("session_shutdown", async () => {
       this.stopAgents();
       // A window left open would outlive the session and answer into nothing.
@@ -998,6 +1001,7 @@ class QuestionSession {
       activeSection: this.activeSection,
       isSummaryOpen: this.isSummaryOpen,
       sessionContext: this.activeSection && ctx ? this.sessionContext(ctx) : undefined,
+      latestReply: this.isSummaryOpen && ctx ? latestReply(ctx.sessionManager.getBranch()) : undefined,
       thinking: this.thinking,
       hideAnswered: this.hideAnswered,
       error: this.error,
@@ -1204,14 +1208,4 @@ class QuestionSession {
 /** Writes the choices an agent offered as a message of its thread, its prompt as the words. */
 function offerMessage(offer: ChoiceOffer): ThreadMessage {
   return { from: "agent", text: offer.prompt, choices: offer.choices, multiple: offer.multiple };
-}
-
-/** Reads the text of a message's content, a string or a list of blocks. */
-function messageText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .filter((block) => block?.type === "text")
-    .map((block) => block.text ?? "")
-    .join("");
 }
