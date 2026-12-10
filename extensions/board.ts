@@ -5,6 +5,10 @@ export type QuestionStatus = "open" | "final";
 export interface ThreadMessage {
   from: "user" | "agent" | "session";
   text: string;
+  /** When it was said, as an ISO time; a set stored before times were kept has none. */
+  at?: string;
+  /** On the message that opens a round: the round in at most 15 words, once it is written. */
+  summary?: string;
 }
 
 /** One choice the asking session offers, shown in the window as it was asked. */
@@ -181,9 +185,16 @@ export class QuestionBoard {
     }, []);
   }
 
-  /** Adds a line to a question's thread. */
+  /** Adds a line to a question's thread, stamped with the time it was said. */
   addMessage(code: string, message: ThreadMessage): void {
-    this.get(code).thread.push(message);
+    this.get(code).thread.push({ ...message, at: message.at ?? new Date().toISOString() });
+  }
+
+  /** Records the short summary of one round, on the message that opens it. */
+  summarize(code: string, round: number, summary: string): void {
+    const opening = this.roundsOf(code)[round - 1]?.messages[0];
+    // A round can vanish when the user resumes another set while its summary is written.
+    if (opening) opening.summary = summary;
   }
 
   /**
@@ -223,7 +234,23 @@ export class QuestionBoard {
     question.status = "final";
     question.answer = resolved;
     question.notes = notes || undefined;
-    question.thread.push({ from: "user", text: `answer: ${resolved}${notes ? ` - ${notes}` : ""}` });
+    this.addMessage(code, { from: "user", text: `answer: ${resolved}${notes ? ` - ${notes}` : ""}` });
+  }
+
+  /**
+   * Replaces the answer of an answered question with the user's new one, which its thread records as an answer.
+   *
+   * Raises:
+   *   Error: when the question is still open, since there is no answer to replace.
+   */
+  replace(code: string, answer: string, notes?: string): void {
+    const question = this.get(code);
+    // An open question takes its first answer through finalize.
+    if (question.status === "open") throw new Error(`${code} has no answer to replace`);
+    const resolved = this.resolveAnswer(code, answer);
+    question.answer = resolved;
+    question.notes = notes || undefined;
+    this.addMessage(code, { from: "user", text: `answer: ${resolved}${notes ? ` - ${notes}` : ""}` });
   }
 
   /**
@@ -239,7 +266,7 @@ export class QuestionBoard {
     question.status = "open";
     question.answer = undefined;
     question.notes = undefined;
-    question.thread.push({ from: "session", text: `reopened: ${why}` });
+    this.addMessage(code, { from: "session", text: `reopened: ${why}` });
   }
 
   /**
@@ -296,7 +323,7 @@ export class QuestionBoard {
     requireLetters(options, revision.exclusive ?? question.exclusive);
     const changed = Object.keys(revision).filter((key) => revision[key as keyof Revision] !== undefined);
     Object.assign(question, Object.fromEntries(changed.map((key) => [key, revision[key as keyof Revision]])));
-    question.thread.push({ from: "agent", text: `revised: the ${changed.join(", ")}` });
+    this.addMessage(code, { from: "agent", text: `revised: the ${changed.join(", ")}` });
   }
 
   /**
@@ -336,7 +363,7 @@ export class QuestionBoard {
     const question = this.get(code);
     // Only an answer can be taken back.
     if (question.status === "open") throw new Error(`${code} has no answer to undo`);
-    question.thread.push({
+    this.addMessage(code, {
       from: "user",
       text: `withdrew: ${question.answer}${question.notes ? ` - ${question.notes}` : ""}`,
     });

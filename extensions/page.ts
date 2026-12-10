@@ -72,8 +72,22 @@ export interface PageQuestion {
   exclusive: number[][];
   answer?: string;
   notes?: string;
+  /** The options the answer picked, so the page shows them checked and a new pick replaces them. */
+  picked: number[];
   thinking: boolean;
-  history: PageMessageEntry[];
+  exchanges: PageExchange[];
+}
+
+/**
+ * One round of a question's discussion: a message from the user or the session and the agent's replies to it. Every
+ * round but the latest folds to one line, its time and summary.
+ */
+export interface PageExchange {
+  /** When the round opened, as an ISO time. */
+  at?: string;
+  /** The round in at most 15 words, once it is written. */
+  summary?: string;
+  entries: PageMessageEntry[];
 }
 
 /** One entry of a question's history, labelled by who said it and what it was. */
@@ -126,7 +140,7 @@ export function pageState(board: QuestionBoard, view: PageView): PageState {
 
 /** Groups the shown rows by section, each section where its first question was asked, and drops an empty one. */
 function sectionsOf(board: QuestionBoard, view: PageView): PageSection[] {
-  const rows = shownRows(board, board.tree(), view.hideAnswered);
+  const rows = shownRows(board, board.tree(), view);
   const sections = new Map<string, PageRow[]>();
   for (const row of rows) {
     const name = row.question.section ?? DEFAULT_SECTION;
@@ -135,11 +149,14 @@ function sectionsOf(board: QuestionBoard, view: PageView): PageSection[] {
   return [...sections].map(([name, sectionRows]) => ({ name, rows: sectionRows }));
 }
 
-/** Keeps every row, or, with answered ones hidden, the open ones and the parents above them for their place. */
-function shownRows(board: QuestionBoard, rows: TreeRow[], hideAnswered: boolean): TreeRow[] {
-  if (!hideAnswered) return rows;
+/**
+ * Keeps every row, or, with answered ones hidden, the open ones, the open page's question until the user leaves it,
+ * and the parents above them for their place.
+ */
+function shownRows(board: QuestionBoard, rows: TreeRow[], view: PageView): TreeRow[] {
+  if (!view.hideAnswered) return rows;
   const kept = new Set<string>();
-  for (const row of rows.filter((row) => row.question.status === "open")) {
+  for (const row of rows.filter((row) => row.question.status === "open" || row.question.code === view.active)) {
     for (let code: string | undefined = row.question.code; code !== undefined; code = board.get(code).parent)
       kept.add(code);
   }
@@ -203,9 +220,23 @@ function pageQuestion(board: QuestionBoard, question: Question, view: PageView):
     exclusive: (question.exclusive ?? []).map((group) => group.map((letter) => letter.charCodeAt(0) - 65)),
     answer: question.answer,
     notes: question.notes,
+    picked: pickedOptions(question),
     thinking: view.thinking.has(question.code),
-    history: question.thread.map(historyEntry),
+    exchanges: board.roundsOf(question.code).map((round) => ({
+      at: round.messages[0].at,
+      summary: round.messages[0].summary,
+      entries: round.messages.map(historyEntry),
+    })),
   };
+}
+
+/** Reads the options an answer picked from its letters, `A. CSV; C. JSON`; an answer in the user's words picks none. */
+function pickedOptions(question: Question): number[] {
+  if (question.status !== "final" || !question.answer) return [];
+  const parts = question.answer.split("; ").map((part) => /^([A-Z])\. (.*)$/.exec(part));
+  // An answer in the user's own words is not a list of options, even when it starts like one.
+  if (parts.some((part) => !part || question.options[part[1].charCodeAt(0) - 65]?.label !== part[2])) return [];
+  return parts.map((part) => part![1].charCodeAt(0) - 65);
 }
 
 /** Lists the questions above one, top question first. */
@@ -236,6 +267,8 @@ const markdown = new Marked({
     // Question text comes from a model; raw HTML in it could run script that answers questions in the user's name.
     html: ({ text }: Tokens.HTML | Tokens.Tag) => escapeHtml(text),
     code: ({ text, lang }: Tokens.Code) => {
+      // The window draws a mermaid block as a diagram from its source.
+      if (lang === "mermaid") return `<pre class="mermaid">${escapeHtml(text)}</pre>`;
       const language = lang && hljs.getLanguage(lang) ? lang : undefined;
       const body = language ? hljs.highlight(text, { language }).value : escapeHtml(text);
       return `<pre><code class="hljs">${body}</code></pre>`;

@@ -7,10 +7,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
 import { QuestionAgent, QUESTION_AGENT_ENV } from "./agent.ts";
-import { QuestionBoard, type AskInput, type Question, type Revision } from "./board.ts";
+import { QuestionBoard, type AskInput, type Question, type Revision, type ThreadMessage } from "./board.ts";
 import { pageState, type PageMessage } from "./page.ts";
 import { readAddressed, readOptionAnswer, statusLine, type WindowState } from "./panel.ts";
 import { describeRecord, QuestionStore, type QuestionRecord } from "./store.ts";
+import { summarizeRound, summaryModel } from "./summary.ts";
 import { QuestionWindow } from "./window.ts";
 import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 
@@ -40,6 +41,8 @@ class QuestionSession {
   private readonly agents = new Map<string, QuestionAgent>();
   private readonly thinking = new Set<string>();
   private readonly waiters = new Map<string, (answer: string) => void>();
+  /** The rounds whose summary is being written, as `Q1:2`, so a save while one runs starts no second. */
+  private readonly summarizing = new Set<string>();
   /** The question whose page is open in the window. */
   private active?: string;
   private hideAnswered = false;
@@ -307,10 +310,10 @@ class QuestionSession {
     this.board.requireAnswerable(code);
     this.active = code;
     if (!rest) return this.openWindow();
-    if (OWN_ANSWER.test(rest)) return this.finalize(code, this.ownAnswer(rest));
+    if (OWN_ANSWER.test(rest)) return this.answer(code, this.ownAnswer(rest));
     // An option's letter first, such as `@Q1 B keep the old CSV too`, answers with that option and the notes after it.
     const picked = readOptionAnswer(this.board, code, rest);
-    if (picked) return this.finalize(code, String.fromCharCode(65 + picked.option), picked.notes);
+    if (picked) return this.answer(code, String.fromCharCode(65 + picked.option), picked.notes);
     this.send(code, rest);
   }
 
@@ -399,11 +402,46 @@ class QuestionSession {
     this.refresh();
   }
 
-  /** Stores the board in the session and redraws the status line and the window. */
+  /** Stores the board in the session, redraws the status line and the window, and summarizes finished rounds. */
   private save(): void {
     this.pi.appendEntry(ENTRY_TYPE, { questions: this.board.snapshot(), ...this.viewState() });
     this.store?.save(this.record());
     this.refresh();
+    this.summarizeRounds();
+  }
+
+  /**
+   * Starts a summary for every round that a later one closed and that has none yet: the window folds those rounds to
+   * their time and summary, and keeps only the latest open.
+   */
+  private summarizeRounds(): void {
+    const ctx = this.ctx;
+    // Summaries run in the session's folder on its models; before the session starts there is neither.
+    if (!ctx) return;
+    for (const { question } of this.board.tree()) {
+      const rounds = this.board.roundsOf(question.code).slice(0, -1);
+      for (const round of rounds.filter((round) => !round.messages[0].summary))
+        this.summarize(question.code, round.number, round.messages, ctx);
+    }
+  }
+
+  /** Writes one round's summary in the background, and stores it once it arrives. */
+  private summarize(code: string, round: number, messages: ThreadMessage[], ctx: ExtensionContext): void {
+    const key = `${code}:${round}`;
+    // A summary already on its way would only be written twice.
+    if (this.summarizing.has(key)) return;
+    this.summarizing.add(key);
+    const available = ctx.modelRegistry.getAvailable().map((model) => `${model.provider}/${model.id}`);
+    const session = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+    summarizeRound(messages, { cwd: ctx.cwd, model: summaryModel(available, session) })
+      .then((summary) => {
+        this.summarizing.delete(key);
+        this.board.summarize(code, round, summary);
+        this.save();
+      })
+      // A failed summary leaves the round's title on its folded line, which still says what it was; its key stays
+      // taken, so every later save does not start pi again for it.
+      .catch(() => {});
   }
 
   /** Describes this session's questions as the file the store keeps. */
@@ -569,9 +607,38 @@ class QuestionSession {
     if (message.action === "undo") return this.undo(message.code);
     if (message.action === "chat") return this.address(message.code, message.text);
     this.board.requireAnswerable(message.code);
-    if (message.own !== undefined)
-      return this.finalize(message.code, this.ownAnswer("= " + message.own), message.notes);
-    this.finalize(message.code, this.board.choiceAnswer(message.code, message.options ?? []), message.notes);
+    if (message.own !== undefined) return this.answer(message.code, this.ownAnswer("= " + message.own), message.notes);
+    this.answer(message.code, this.board.choiceAnswer(message.code, message.options ?? []), message.notes);
+  }
+
+  /** Answers an open question, or replaces the answer of an answered one. */
+  private answer(code: string, answer: string, notes?: string): void {
+    if (this.board.get(code).status === "final") return this.change(code, answer, notes);
+    this.finalize(code, answer, notes);
+  }
+
+  /**
+   * Replaces the user's answer with a new one, as undoing and answering again would, but tells the session once: what
+   * the answer was, what it is now, and which answers that waited for it are open again.
+   */
+  private change(code: string, answer: string, notes?: string): void {
+    const question = this.board.get(code);
+    const before = question.answer + (question.notes ? ` - ${question.notes}` : "");
+    const dependents = this.board.dependentsOf(code);
+    this.board.replace(code, answer, notes);
+    this.reopenDependents(code, dependents);
+    this.save();
+    this.tellChanged(this.board.get(code), before, dependents);
+  }
+
+  /** Wakes the session with a replaced answer, to correct the work built on the old one. */
+  private tellChanged(question: Question, before: string, dependents: string[]): void {
+    const after = question.answer + (question.notes ? ` - ${question.notes}` : "");
+    this.wake("question-changed", [
+      `The user changed their answer to ${question.code} (${question.question}) from: ${before}, to: ${after}`,
+      ...(dependents.length ? [`${dependents.join(", ")} waited for it and are open again.`] : []),
+      `Check the new answer against what you know, and call reopen_question with ${question.code} and why if it conflicts. Correct every answer, question and piece of work that relied on the old answer.`,
+    ]);
   }
 
   /**

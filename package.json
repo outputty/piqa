@@ -43,6 +43,7 @@
     "@earendil-works/pi-tui": "1.8.0",
     "@tailwindcss/cli": "^4.3.5",
     "esbuild": "^0.28.2",
+    "mermaid": "^12.4.1",
     "preact": "^11.3.0",
     "prettier": "^3.9.4",
     "tailwindcss": "^4.3.5"
