@@ -121,6 +121,7 @@ class QuestionSession {
       promptGuidelines: [
         "Keep question to one short sentence, the page's title, and put what it is about and why it is asked in description.",
         "Use ask for every question to the user, one call per question, with its own example and its options; give each option a context saying what exactly it does, with an example, and why it is suggested or not. Leave out an Other option: the user answers in their own words in the window's Ask box.",
+        "Write every example, the question's and each option's, as one file that runs as is in an empty folder: it imports no relative path such as ./crm.ts, pastes in each definition it uses from the repo's files, imports only installed packages, and shows its real output.",
         "Give each top question a short section, such as Export or Permissions, reusing an earlier question's section where it fits, so the window groups questions by topic; a follow-up stays in its parent's section.",
         "Pass preamble with a section's first question, and again whenever its context changes, so the section's page opens with what the user needs to know.",
         "Make each section unblock one piece of work on its own: an answer reaches you once its question and every follow-up under it are answered, and a section's last answer tells you to start that section's work while the user answers the rest.",
@@ -139,7 +140,7 @@ class QuestionSession {
         example: Type.Optional(
           Type.String({
             description:
-              "Its own end-to-end example, as the user would write it, with its output, as markdown: code in a fenced block, such as ```ts; an example with no fence shows as one code block",
+              "Its own end-to-end example, as the user would write it, one file that runs as is in an empty folder, with no relative import, with its output, as markdown: code in a fenced block, such as ```ts; an example with no fence shows as one code block",
           }),
         ),
         options: Type.Optional(
@@ -149,7 +150,8 @@ class QuestionSession {
               detail: Type.Optional(Type.String({ description: "A few words on what it changes and costs" })),
               context: Type.Optional(
                 Type.String({
-                  description: "What exactly the option does, shown as an example, and why it is suggested or not",
+                  description:
+                    "What exactly the option does, shown as an example that runs as is, and why it is suggested or not",
                 }),
               ),
             }),

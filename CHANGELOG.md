@@ -1,5 +1,11 @@
 # @outputty/piqa
 
+## 0.6.1
+
+### Patch Changes
+
+- Every example in a question, the question's and each option's, is one file that runs as is in an empty folder: `ask` and `revise_question` tell the session to paste in the definitions it uses rather than import the repo's files.
+
 ## 0.6.0
 
 ### Minor Changes
