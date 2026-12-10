@@ -57,3 +57,5 @@ pnpm test
 pnpm format:check
 npm pack --dry-run
 ```
+
+To release, run `pnpm changeset` (patch for a fix, minor for new behaviour), then `pnpm changeset version` in the same PR; merging to `main` publishes to npm, tags `v<version>` and creates the GitHub Release through `.github/workflows/release.yml`.
