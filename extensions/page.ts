@@ -1,6 +1,13 @@
 import hljs from "highlight.js/lib/common";
 import { Marked, type Tokens } from "marked";
-import { DEFAULT_SECTION, type Question, type QuestionBoard, type ThreadMessage, type TreeRow } from "./board.ts";
+import {
+  DEFAULT_SECTION,
+  type Question,
+  type QuestionBoard,
+  type ThreadMessage,
+  type TicketSummary,
+  type TreeRow,
+} from "./board.ts";
 
 /** Marks a section's key among question codes, in the agents at work: `§Export` is the Export section's agent. */
 export const SECTION_KEY = "§";
@@ -103,6 +110,13 @@ export interface PageExchange {
 
 /** One entry of a question's history, labelled by who said it and what it was. */
 export interface PageMessageEntry {
+  /** Where the message sits in its thread, so a pick among its choices names it. */
+  index: number;
+  /** Choices the agent offered under it, drawn as buttons, or checkboxes when several may be picked. */
+  choices?: string[];
+  multiple?: boolean;
+  /** The choices the user picked, which lock the offer. */
+  picked?: string[];
   from: "user" | "agent" | "session";
   /** `You`, `You answered`, `You undid`, `Agent` or `Session reopened`. */
   title: string;
@@ -119,8 +133,24 @@ export interface PageSectionPage {
   exchanges: PageExchange[];
 }
 
-/** The executive summary's page: the session's summary of the whole solution and the user's steering. */
+/** One ticket on the summary page, its parts rendered to safe HTML. */
+export interface PageTicket {
+  title: string;
+  /** The filed ticket's link, and its short label, such as `#1783`; a draft has neither. */
+  url?: string;
+  label?: string;
+  problemHtml: string;
+  solutionHtml: string;
+  endStateHtml?: string;
+  architectureHtml?: string;
+  beforeHtml?: string;
+  afterHtml?: string;
+}
+
+/** The executive summary's page: the tickets the session will file, or has, and the user's steering. */
 export interface PageSummaryPage {
+  tickets: PageTicket[];
+  /** A summary written as one page, before the page listed tickets. */
   html?: string;
   at?: string;
   after?: string;
@@ -154,6 +184,7 @@ export type PageMessage =
   | { action: "chat"; code: string; text: string }
   | { action: "openSection"; name: string }
   | { action: "chatSection"; name: string; text: string }
+  | { action: "choose"; code?: string; section?: string; index: number; picks: string[] }
   | { action: "openSummary" }
   | { action: "steer"; text: string };
 
@@ -283,7 +314,7 @@ function pageQuestion(board: QuestionBoard, question: Question, view: PageView):
     exchanges: board.roundsOf(question.code).map((round) => ({
       at: round.messages[0].at,
       summary: round.messages[0].summary,
-      entries: round.messages.map(historyEntry),
+      entries: round.messages.map((message) => historyEntry(message, question.thread)),
     })),
   };
 }
@@ -300,7 +331,7 @@ function sectionPage(board: QuestionBoard, name: string, view: PageView): PageSe
     exchanges: board.sectionRounds(name).map((round) => ({
       at: round.messages[0].at,
       summary: round.messages[0].summary,
-      entries: round.messages.map(historyEntry),
+      entries: round.messages.map((message) => historyEntry(message, section.thread)),
     })),
   };
 }
@@ -309,13 +340,14 @@ function sectionPage(board: QuestionBoard, name: string, view: PageView): PageSe
 function summaryPage(board: QuestionBoard): PageSummaryPage {
   const summary = board.getSummary();
   return {
+    tickets: (summary.tickets ?? []).map(pageTicket),
     html: summary.text ? renderMarkdown(summary.text) : undefined,
     at: summary.at,
     after: summary.after,
     exchanges: board.summaryRounds().map((round) => ({
       at: round.messages[0].at,
       summary: round.messages[0].summary,
-      entries: round.messages.map(historyEntry),
+      entries: round.messages.map((message) => historyEntry(message, summary.thread)),
     })),
   };
 }
@@ -327,6 +359,26 @@ function summaryPage(board: QuestionBoard): PageSummaryPage {
 function fencedExample(example: string): string {
   if (/^\s*(```|~~~)/m.test(example)) return example;
   return "```\n" + example.replace(/\n+$/, "") + "\n```";
+}
+
+/** Describes one ticket of the summary page: its parts as safe HTML, its code before and after as code blocks. */
+function pageTicket(ticket: TicketSummary): PageTicket {
+  const code = (text: string | undefined) =>
+    text ? renderMarkdown("```" + (ticket.language ?? "") + "\n" + text.replace(/\n+$/, "") + "\n```") : undefined;
+  // Only a web link opens, as in the rest of the page.
+  const url = ticket.url && /^https?:\/\//i.test(ticket.url) ? ticket.url : undefined;
+  const number = url && /\/(?:issues|pull)\/(\d+)/.exec(url)?.[1];
+  return {
+    title: ticket.title,
+    url,
+    label: url ? (number ? "#" + number : "open") : undefined,
+    problemHtml: renderMarkdown(ticket.problem),
+    solutionHtml: renderMarkdown(ticket.solution),
+    endStateHtml: ticket.endState ? renderMarkdown(ticket.endState) : undefined,
+    architectureHtml: ticket.architecture ? renderMarkdown(ticket.architecture) : undefined,
+    beforeHtml: code(ticket.before),
+    afterHtml: code(ticket.after),
+  };
 }
 
 /** Lists the questions above one, top question first. */
@@ -348,11 +400,21 @@ const ENTRY_KINDS = [
 ];
 
 /** Labels one message of a thread by who said it and what it was, its words rendered to safe HTML. */
-function historyEntry(message: ThreadMessage): PageMessageEntry {
+function historyEntry(message: ThreadMessage, thread: ThreadMessage[]): PageMessageEntry {
   const kind = ENTRY_KINDS.find((entry) => message.text.startsWith(entry.prefix));
   const text = kind ? message.text.slice(kind.prefix.length) : message.text;
-  const title = kind?.title ?? { user: "You", agent: "Agent", session: "Session" }[message.from];
-  return { from: message.from, title, html: renderMarkdown(text) };
+  const title = message.choices
+    ? "Agent asks"
+    : (kind?.title ?? { user: "You", agent: "Agent", session: "Session" }[message.from]);
+  return {
+    from: message.from,
+    title,
+    html: renderMarkdown(text),
+    index: thread.indexOf(message),
+    choices: message.choices,
+    multiple: message.multiple,
+    picked: message.picked,
+  };
 }
 
 const markdown = new Marked({

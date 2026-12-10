@@ -6,10 +6,11 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
-import { QuestionAgent, QUESTION_AGENT_ENV, type AgentAnswer } from "./agent.ts";
+import { QuestionAgent, QUESTION_AGENT_ENV, type AgentAnswer, type ChoiceOffer } from "./agent.ts";
 import {
   DEFAULT_SECTION,
   QuestionBoard,
+  SUMMARY_SHAPE,
   type AnswerBy,
   type AskInput,
   type Question,
@@ -17,6 +18,7 @@ import {
   type Section,
   type Summary,
   type ThreadMessage,
+  type TicketSummary,
 } from "./board.ts";
 import { pageState, SECTION_KEY, type PageMessage } from "./page.ts";
 import { readAddressed, readOptionAnswer, statusLine, type WindowState } from "./panel.ts";
@@ -28,6 +30,8 @@ import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui"
 const ENTRY_TYPE = "questions";
 /** The notes the extension writes into a thread as the agent's, which are not something the agent said. */
 const NOTE = /^(revised: |answered for you: |could not )/;
+/** Tells whether a round's summary is in the current shape, one line of actions; one in an older shape is written again. */
+const isCurrentSummary = (opening: ThreadMessage) => !!opening.summary && opening.summaryShape === SUMMARY_SHAPE;
 /** The key of the summary page's steering among question codes, in the summaries being written. */
 const SUMMARY_KEY = "★summary";
 const WIDGET_KEY = "questions";
@@ -215,23 +219,38 @@ class QuestionSession {
       name: "write_summary",
       label: "Write summary",
       description:
-        "Rewrites the executive summary in the user's questions window: the decisions so far by section, what each spike found, and the questions still open. The user steers the whole solution from it.",
+        "Rewrites the summary page in the user's questions window: one executive summary per ticket that will be filed, or is, as the answers stand now. Each has the problem, the solution and the end state in a sentence or two each, then either a high-level overview of the architecture change or, for one specific code change, the code before and after, and the ticket's link once it is filed. Never the full plan, and never a log of steps taken. The user steers the whole solution from it.",
       promptGuidelines: [
-        "Use write_summary after a section's work or spike is done, and after acting on the user's steering, so the summary always shows the decisions as they stand.",
+        "Use write_summary whenever answers reach you, after a section's work or spike, after filing a ticket, and after acting on the user's steering, so the page always shows the tickets as they stand.",
+        "In write_summary give each ticket either architecture, a high-level overview where a mermaid diagram fits, or before and after code for one specific change; keep problem, solution and endState to a sentence or two each.",
       ],
       parameters: Type.Object({
-        summary: Type.String({
-          description: "The whole summary, markdown: decisions by section, spike findings, open questions",
-        }),
+        tickets: Type.Array(
+          Type.Object({
+            title: Type.String({ description: "The ticket's title" }),
+            url: Type.Optional(Type.String({ description: "The filed ticket's link; leave out while it is a draft" })),
+            problem: Type.String({ description: "What is wrong or missing today, a sentence or two, markdown" }),
+            solution: Type.String({ description: "What the answers decided to build, a sentence or two, markdown" }),
+            endState: Type.Optional(Type.String({ description: "What holds once it is built, a sentence or two" })),
+            architecture: Type.Optional(
+              Type.String({
+                description: "A high-level overview of the architecture change, markdown; a mermaid block draws",
+              }),
+            ),
+            before: Type.Optional(Type.String({ description: "The code as it is today, for one specific change" })),
+            after: Type.Optional(Type.String({ description: "The same code once the ticket is built" })),
+            language: Type.Optional(Type.String({ description: "The language of before and after, such as ts" })),
+          }),
+        ),
         after: Type.Optional(
           Type.String({ description: "The section whose finished work it follows, such as Export" }),
         ),
       }),
-      execute: async (_id, params: { summary: string; after?: string }) => {
-        this.board.writeSummary(params.summary, params.after);
+      execute: async (_id, params: { tickets: TicketSummary[]; after?: string }) => {
+        this.board.writeSummary(params.tickets, params.after);
         this.save();
         return {
-          content: [{ type: "text" as const, text: "The summary in the user's window is rewritten." }],
+          content: [{ type: "text" as const, text: `The summary page shows ${params.tickets.length} ticket(s).` }],
           details: {},
         };
       },
@@ -432,6 +451,10 @@ class QuestionSession {
       onError: (message) => this.fail(code, message),
       onRevise: (revision) => this.revise(code, revision),
       onAnswer: (answer) => this.answerFor(code, answer),
+      onOfferChoices: (offer) => {
+        this.board.addMessage(code, offerMessage(offer));
+        this.save();
+      },
     });
     this.agents.set(code, agent);
     return agent;
@@ -522,6 +545,10 @@ class QuestionSession {
         this.save();
       },
       onAnswer: () => {},
+      onOfferChoices: (offer) => {
+        this.board.addSectionMessage(name, offerMessage(offer));
+        this.save();
+      },
     });
     this.agents.set(key, agent);
     return agent;
@@ -552,7 +579,7 @@ class QuestionSession {
       return `${question.code}${question.parent ? ` (follows ${question.parent})` : ""}: ${question.question} [${state}]${options.length ? " - options " + options.join(", ") : ""}`;
     });
     return [
-      `You are the agent for section ${name}, a group of questions a pi session asked the user while it keeps working. Help the user understand the section: answer what they ask, explain its context, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user asks to expand or correct the section's context, rewrite its preamble with revise_section. When they ask to change one of its questions, rewrite it with revise_question and its code; only open questions in this section can change.`,
+      `You are the agent for section ${name}, a group of questions a pi session asked the user while it keeps working. Help the user understand the section: answer what they ask, explain its context, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user asks to expand or correct the section's context, rewrite its preamble with revise_section. When they ask to change one of its questions, rewrite it with revise_question and its code; only open questions in this section can change. When you put a question to them whose reply would be a pick, such as yes or no or one of a few, offer it with offer_choices rather than asking them to type; answer their own questions in words.`,
       ...(section.preamble ? [`The section's preamble: ${section.preamble}`] : []),
       `Its questions:\n${questions.join("\n")}`,
       `What the asking session was doing:\n${this.sessionContext(ctx)}`,
@@ -615,10 +642,10 @@ class QuestionSession {
           ...(discussion ? [`The question's agent last said: ${discussion.slice(0, CONTEXT_CHARS)}`] : []),
         ];
       }),
-      `Check each against what you know. If one conflicts with a fact, a principle or the code, call reopen_question with its code and why; otherwise start the work these answers unblock, with a spike where one settles a fact, while the user answers the rest.`,
+      `Check each against what you know. If one conflicts with a fact, a principle or the code, call reopen_question with its code and why; otherwise start the work these answers unblock, with a spike where one settles a fact, while the user answers the rest. Then rewrite the summary with write_summary: each ticket as it now stands.`,
       ...(isSectionDone
         ? [
-            `Every question in section ${section} is answered. Start that section's work now, while the user answers the other sections. When that work, or its spike, is done, rewrite the summary with write_summary, after ${section}.`,
+            `Every question in section ${section} is answered. Start that section's work now, while the user answers the other sections. When that work, or its spike, is done, rewrite the summary with write_summary, after ${section}, with each ticket as it now stands.`,
           ]
         : []),
     ];
@@ -675,7 +702,7 @@ class QuestionSession {
   private brief(question: Question, text: string, ctx: ExtensionContext): string {
     const parent = question.parent ? this.board.get(question.parent) : undefined;
     return [
-      `You are the agent for question ${question.code}, asked by a pi session that keeps working while the user decides. Help the user decide: answer what they ask about this question, show examples, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user's clarifying questions show that the question, its example or its options are unclear, incomplete or wrong, rewrite them with revise_question, deleting wrong options; the user is reading the question and sees the revision at once. When the user's message states their choice, answer the question for them with answer_question; when their choice matches no option, offer to add it as a new option and answer once they agree.${question.status === "final" ? ` It is answered: ${question.answer}${question.notes ? " - " + question.notes : ""}; answer_question replaces that answer.` : ""}`,
+      `You are the agent for question ${question.code}, asked by a pi session that keeps working while the user decides. Help the user decide: answer what they ask about this question, show examples, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user's clarifying questions show that the question, its example or its options are unclear, incomplete or wrong, rewrite them with revise_question, deleting wrong options; the user is reading the question and sees the revision at once. When the user's message states their choice, answer the question for them with answer_question; when their choice matches no option, offer to add it as a new option and answer once they agree. When you put a question to them whose reply would be a pick, such as yes or no or one of a few, offer it with offer_choices rather than asking them to type; answer their own questions in words.${question.status === "final" ? ` It is answered: ${question.answer}${question.notes ? " - " + question.notes : ""}; answer_question replaces that answer.` : ""}`,
       `Question ${question.code}: ${question.question}`,
       ...(question.description ? [`About it: ${question.description}`] : []),
       ...(question.example ? [`Example: ${question.example}`] : []),
@@ -774,17 +801,17 @@ class QuestionSession {
     if (!ctx) return;
     for (const { question } of this.board.tree()) {
       const rounds = this.board.roundsOf(question.code).slice(0, -1);
-      for (const round of rounds.filter((round) => !round.messages[0].summary))
+      for (const round of rounds.filter((round) => !isCurrentSummary(round.messages[0])))
         this.summarize(question.code, round.number, round.messages, ctx);
     }
     for (const round of this.board
       .summaryRounds()
       .slice(0, -1)
-      .filter((round) => !round.messages[0].summary))
+      .filter((round) => !isCurrentSummary(round.messages[0])))
       this.summarize(SUMMARY_KEY, round.number, round.messages, ctx);
     for (const section of this.board.sectionSnapshot()) {
       const rounds = this.board.sectionRounds(section.name).slice(0, -1);
-      for (const round of rounds.filter((round) => !round.messages[0].summary))
+      for (const round of rounds.filter((round) => !isCurrentSummary(round.messages[0])))
         this.summarize(SECTION_KEY + section.name, round.number, round.messages, ctx);
     }
   }
@@ -995,10 +1022,28 @@ class QuestionSession {
     if (message.action === "openSection") return this.openSection(message.name);
     if (message.action === "chatSection") return this.sendToSection(message.name, message.text);
     if (message.action === "openSummary") return this.openSummary();
+    if (message.action === "choose") return this.choose(message);
     if (message.action === "steer") return this.steer(message.text);
     this.board.requireAnswerable(message.code);
     if (message.own !== undefined) return this.answer(message.code, this.ownAnswer("= " + message.own), message.notes);
     this.answer(message.code, this.board.choiceAnswer(message.code, message.options ?? []), message.notes);
+  }
+
+  /**
+   * Takes the user's click on an agent's choices as their reply: the offer locks with the pick, and the pick goes to
+   * the agent that offered it, as if typed in the Ask box.
+   */
+  private choose(message: Extract<PageMessage, { action: "choose" }>): void {
+    const text = message.picks.join(", ");
+    if (message.section !== undefined) {
+      this.board.pickChoice(this.board.sectionOf(message.section).thread, message.index, message.picks);
+      return this.sendToSection(message.section, text);
+    }
+    const code = message.code ?? "";
+    this.board.requireAnswerable(code);
+    this.board.pickChoice(this.board.get(code).thread, message.index, message.picks);
+    // Straight to the agent: a pick such as "B" must not read as an answer by option letter.
+    this.send(code, text);
   }
 
   /** Opens a section's page in the window. */
@@ -1024,7 +1069,7 @@ class QuestionSession {
     this.save();
     this.wake("questions-steer", [
       `The user steers the whole solution from the summary page: ${text}`,
-      "Act on it across the questions and your work: reopen answers it overturns with reopen_question, rewrite open questions with revise_question and section preambles with revise_section, ask new questions where needed, and correct the work built on what changed. Then rewrite the summary with write_summary.",
+      "Act on it across the questions and your work: reopen answers it overturns with reopen_question, rewrite open questions with revise_question and section preambles with revise_section, ask new questions where needed, and correct the work built on what changed. Then rewrite the summary with write_summary: each ticket as it now stands.",
     ]);
   }
 
@@ -1119,6 +1164,11 @@ class QuestionSession {
     if (!this.ctx) throw new Error("questions: no session context yet");
     return this.ctx;
   }
+}
+
+/** Writes the choices an agent offered as a message of its thread, its prompt as the words. */
+function offerMessage(offer: ChoiceOffer): ThreadMessage {
+  return { from: "agent", text: offer.prompt, choices: offer.choices, multiple: offer.multiple };
 }
 
 /** Reads the text of a message's content, a string or a list of blocks. */

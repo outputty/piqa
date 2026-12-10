@@ -79,6 +79,10 @@
   .md code {
     @apply font-mono text-[13px];
   }
+  /* A diagram shrinks with the page rather than pushing it wider than the window. */
+  .diagram svg {
+    @apply h-auto max-w-full;
+  }
 }
 
 /* highlight.js marks code tokens with these classes. */

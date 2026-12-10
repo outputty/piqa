@@ -11,6 +11,7 @@ export const AGENT_SCOPE_ENV = "OUTPUTTY_AGENT_SCOPE";
  */
 export default function registerRevise(pi: ExtensionAPI): void {
   const isSection = process.env[AGENT_SCOPE_ENV] === "section";
+  registerOfferChoices(pi);
   pi.registerTool({
     name: "revise_question",
     label: "Revise question",
@@ -95,6 +96,34 @@ function registerReviseSection(pi: ExtensionAPI): void {
     parameters: Type.Object({ preamble: Type.String({ description: "The section's new preamble, markdown" }) }),
     execute: async () => ({
       content: [{ type: "text" as const, text: "The section's page now shows the new preamble." }],
+      details: {},
+    }),
+  });
+}
+
+/** Gives an agent the tool that offers the user clickable choices under its reply, in place of a typed answer. */
+function registerOfferChoices(pi: ExtensionAPI): void {
+  pi.registerTool({
+    name: "offer_choices",
+    label: "Offer choices",
+    description:
+      "Shows the user clickable choices under your reply, such as Yes and No, or a few options; their pick arrives as their next message. Use it in place of asking them to type an answer.",
+    promptGuidelines: [
+      "Use offer_choices only for a question you put to the user whose reply would be a pick: a yes or no, one of a few, or several of a few, such as 'Add JSON lines as option C and pick it?' with Yes and No.",
+      "Answer the user's own questions in words, never with offer_choices.",
+    ],
+    parameters: Type.Object({
+      prompt: Type.String({ description: "The question the choices answer, one short sentence" }),
+      choices: Type.Array(Type.String(), { description: 'The choices, a few words each, such as ["Yes", "No"]' }),
+      multiple: Type.Optional(Type.Boolean({ description: "Let the user pick several before sending" })),
+    }),
+    execute: async () => ({
+      content: [
+        {
+          type: "text" as const,
+          text: "The choices are under your reply; the user's pick arrives as their next message.",
+        },
+      ],
       details: {},
     }),
   });

@@ -1,3 +1,6 @@
+/** Marks a summary written as one line of actions, so one in an older shape is written again. */
+export const SUMMARY_SHAPE = "actions";
+
 /** Whether a question still waits for the user's final answer, has one, or was dropped by the session that asked it. */
 export type QuestionStatus = "open" | "final" | "dropped";
 
@@ -7,8 +10,16 @@ export interface ThreadMessage {
   text: string;
   /** When it was said, as an ISO time; a set stored before times were kept has none. */
   at?: string;
-  /** On the message that opens a round: the round in at most 15 words, once it is written. */
+  /** On the message that opens a round: what the round did, in one line, once it is written. */
   summary?: string;
+  /** The shape the summary was written in; a summary in an older shape is written again. */
+  summaryShape?: string;
+  /** Choices the agent offered under this message, which the user clicks in place of typing. */
+  choices?: string[];
+  /** Whether the user may pick several of the choices. */
+  multiple?: boolean;
+  /** The choices the user picked, once they did; the choices lock then. */
+  picked?: string[];
 }
 
 /** One choice the asking session offers, shown in the window as it was asked. */
@@ -58,8 +69,31 @@ export interface Section {
 }
 
 /** The executive summary the session keeps of the whole solution, and what the user said to steer it. */
+/**
+ * One ticket on the summary page, as an executive summary rather than its plan: the problem, the solution and the end
+ * state, then either a high-level architecture overview or the code before and after.
+ */
+export interface TicketSummary {
+  title: string;
+  /** The filed ticket's link; a ticket without one is a draft. */
+  url?: string;
+  problem: string;
+  solution: string;
+  endState?: string;
+  /** A high-level overview of the architecture change, as markdown; a mermaid diagram draws. */
+  architecture?: string;
+  /** The code as it is today, for a ticket that is one specific change. */
+  before?: string;
+  /** The code once the ticket is built. */
+  after?: string;
+  /** The language of the before and after code, such as `ts`. */
+  language?: string;
+}
+
 export interface Summary {
-  /** The decisions by section, what each spike found, and what is still open, as markdown. */
+  /** The tickets that will be filed, or are, each as an executive summary. */
+  tickets?: TicketSummary[];
+  /** A summary written as one markdown page, before the page listed tickets. */
   text?: string;
   /** When the session last wrote it, as an ISO time. */
   at?: string;
@@ -148,8 +182,9 @@ export class QuestionBoard {
   }
 
   /** Replaces the executive summary with the session's new one, written after a section's work when one is named. */
-  writeSummary(text: string, after?: string): void {
-    this.summary.text = text;
+  writeSummary(tickets: TicketSummary[], after?: string): void {
+    this.summary.tickets = tickets;
+    this.summary.text = undefined;
     this.summary.at = new Date().toISOString();
     this.summary.after = after;
     this.summary.thread.push({
@@ -168,7 +203,9 @@ export class QuestionBoard {
   summarizeSteer(round: number, summary: string): void {
     const opening = this.summaryRounds()[round - 1]?.messages[0];
     // A round can vanish when the user resumes another set while its summary is written.
-    if (opening) opening.summary = summary;
+    if (!opening) return;
+    opening.summary = summary;
+    opening.summaryShape = SUMMARY_SHAPE;
   }
 
   /** Splits the summary's steering into rounds, as a question's discussion is split. */
@@ -267,7 +304,9 @@ export class QuestionBoard {
   summarizeSection(name: string, round: number, summary: string): void {
     const opening = this.sectionRounds(name)[round - 1]?.messages[0];
     // A round can vanish when the user resumes another set while its summary is written.
-    if (opening) opening.summary = summary;
+    if (!opening) return;
+    opening.summary = summary;
+    opening.summaryShape = SUMMARY_SHAPE;
   }
 
   /**
@@ -332,11 +371,34 @@ export class QuestionBoard {
     this.get(code).thread.push({ ...message, at: message.at ?? new Date().toISOString() });
   }
 
+  /**
+   * Records the user's pick among the choices an agent offered in a thread, so they lock and the pick can go on as the
+   * user's reply.
+   *
+   * Raises:
+   *   Error: when the message offers no choices, they are already picked, or a pick is not among them.
+   */
+  pickChoice(thread: ThreadMessage[], index: number, picks: string[]): void {
+    const offer = thread[index];
+    // A pick names an offer the window drew; anything else is a stale page.
+    if (!offer?.choices) throw new Error("that message offers no choices");
+    // An offer takes one pick; a change of mind is a new message to the agent.
+    if (offer.picked) throw new Error(`already picked: ${offer.picked.join(", ")}`);
+    // A pick outside the offer would send the agent something it never offered.
+    if (picks.length === 0 || picks.some((pick) => !offer.choices!.includes(pick)))
+      throw new Error(`pick one of: ${offer.choices.join(", ")}`);
+    // One-pick offers take a single choice.
+    if (picks.length > 1 && !offer.multiple) throw new Error("this offer takes one choice");
+    offer.picked = picks;
+  }
+
   /** Records the short summary of one round, on the message that opens it. */
   summarize(code: string, round: number, summary: string): void {
     const opening = this.roundsOf(code)[round - 1]?.messages[0];
     // A round can vanish when the user resumes another set while its summary is written.
-    if (opening) opening.summary = summary;
+    if (!opening) return;
+    opening.summary = summary;
+    opening.summaryShape = SUMMARY_SHAPE;
   }
 
   /**
@@ -494,13 +556,17 @@ export class QuestionBoard {
     const question = this.get(code);
     const options = revision.options ?? question.options;
     requireLetters(options, revision.exclusive ?? question.exclusive);
-    const changed = Object.keys(revision).filter((key) => revision[key as keyof Revision] !== undefined);
-    if (question.status === "final") this.requireAnswerKept(question, changed, options);
+    const asked = Object.keys(revision).filter((key) => revision[key as keyof Revision] !== undefined);
+    // The answer was given to the question as worded, so an answered question keeps its words and takes the rest.
+    const kept = question.status === "final" ? asked.filter((key) => REWORDING.includes(key)) : [];
+    const changed = asked.filter((key) => !kept.includes(key));
+    if (question.status === "final") this.requireAnswerKept(question, options);
     const picked = this.pickedOptions(code).map((index) => question.options[index].label);
     Object.assign(question, Object.fromEntries(changed.map((key) => [key, revision[key as keyof Revision]])));
     // A kept pick may move to another letter, so the answer names it by its new one.
     if (picked.length) question.answer = picked.map((label) => `${letterOf(options, label)}. ${label}`).join("; ");
-    this.addMessage(code, { from: "agent", text: `revised: the ${changed.join(", ")}` });
+    const keptNote = kept.length ? ` (kept its ${kept.join(", ")}: it is answered)` : "";
+    this.addMessage(code, { from: "agent", text: `revised: the ${changed.join(", ") || "nothing"}${keptNote}` });
   }
 
   /**
@@ -512,10 +578,7 @@ export class QuestionBoard {
   pickedOptions(code: string): number[] {
     const question = this.get(code);
     if (question.status !== "final" || !question.answer) return [];
-    const parts = question.answer.split("; ").map((part) => /^([A-Z])\. (.*)$/.exec(part));
-    // An answer in the user's own words is not a list of options, even when it starts like one.
-    if (parts.some((part) => !part || question.options[part[1].charCodeAt(0) - 65]?.label !== part[2])) return [];
-    return parts.map((part) => part![1].charCodeAt(0) - 65);
+    return readPicks(question.answer, question.options) ?? [];
   }
 
   /**
@@ -525,11 +588,7 @@ export class QuestionBoard {
    * Raises:
    *   Error: naming what the user must undo first.
    */
-  private requireAnswerKept(question: Question, changed: string[], options: QuestionOption[]): void {
-    const reworded = changed.filter((key) => ["question", "description", "example"].includes(key));
-    // The answer was given to the question as worded; new words need a new answer.
-    if (reworded.length)
-      throw new Error(`${question.code} is answered; undo the answer before rewording its ${reworded.join(", ")}`);
+  private requireAnswerKept(question: Question, options: QuestionOption[]): void {
     const dropped = this.pickedOptions(question.code)
       .map((index) => question.options[index].label)
       .filter((label) => !options.some((option) => option.label === label));
@@ -677,6 +736,33 @@ function splitRounds(thread: ThreadMessage[]): Round[] {
     return rounds;
   }, []);
 }
+
+/**
+ * Reads an answer written as options, `A. CSV; C. JSON`, one option at a time, so a label that holds "; " itself still
+ * reads as one option.
+ *
+ * Returns:
+ *   The picked indexes, or undefined when the answer is in the user's own words.
+ */
+function readPicks(answer: string, options: QuestionOption[]): number[] | undefined {
+  const picks: number[] = [];
+  let at = 0;
+  while (at < answer.length) {
+    const index = answer.charCodeAt(at) - 65;
+    const written = `${String.fromCharCode(65 + index)}. ${options[index]?.label}`;
+    // Text that is not the next option, letter and label, makes the whole answer the user's own words.
+    if (!options[index] || !answer.startsWith(written, at)) return undefined;
+    picks.push(index);
+    at += written.length;
+    if (at === answer.length) return picks;
+    if (!answer.startsWith("; ", at)) return undefined;
+    at += 2;
+  }
+  return undefined;
+}
+
+/** The parts of a question its answer was given to, which an answered question keeps. */
+const REWORDING = ["question", "description", "example"];
 
 /** Names the letter an option has in a list, by its label. */
 function letterOf(options: QuestionOption[], label: string): string {

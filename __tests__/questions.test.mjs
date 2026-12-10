@@ -302,16 +302,63 @@ test("a section takes its preamble from its first question's ask, lists its ques
   );
 });
 
-test("the executive summary keeps the session's latest summary, the section it followed, and the user's steering", () => {
+test("the summary page lists each ticket as an executive summary, with its code before and after or its architecture, and a filed ticket's link", () => {
   const board = new QuestionBoard();
   board.ask({ question: "Which format?", section: "Export" });
-  board.writeSummary("## Export\nParquet with zstd.", "Export");
+  const ticket = {
+    title: "Export the reports table",
+    problem: "Users cannot export the table they see.",
+    solution: "An export writes it as Parquet with zstd.",
+    before: "export(rows)",
+    after: 'export(rows, { format: "parquet" })',
+    language: "ts",
+  };
+  board.writeSummary([ticket], "Export");
   board.addSteer("use snappy everywhere");
-  board.writeSummary("## Export\nParquet with snappy.");
+  board.writeSummary([
+    { ...ticket, url: "https://github.com/outputty/laygo/issues/1783" },
+    {
+      title: "Split readers by partition",
+      problem: "A reader reads the unfilled name.",
+      solution: "Read every value-layer.",
+      architecture: "Readers fan out per partition.",
+    },
+  ]);
 
   const { summary, isSummaryOpen } = pageState(board, view({ isSummaryOpen: true }));
   assert.equal(isSummaryOpen, true);
-  assert.equal(summary.html, "<h2>Export</h2>\n<p>Parquet with snappy.</p>\n");
+  assert.deepEqual(
+    summary.tickets.map((shown) => [
+      shown.title,
+      shown.url,
+      shown.label,
+      shown.problemHtml,
+      !!shown.beforeHtml,
+      !!shown.afterHtml,
+      shown.architectureHtml,
+    ]),
+    [
+      [
+        "Export the reports table",
+        "https://github.com/outputty/laygo/issues/1783",
+        "#1783",
+        "<p>Users cannot export the table they see.</p>\n",
+        true,
+        true,
+        undefined,
+      ],
+      [
+        "Split readers by partition",
+        undefined,
+        undefined,
+        "<p>A reader reads the unfilled name.</p>\n",
+        false,
+        false,
+        "<p>Readers fan out per partition.</p>\n",
+      ],
+    ],
+  );
+  assert.match(summary.tickets[0].beforeHtml, /^<pre><code class="hljs">/);
   assert.equal(summary.after, undefined);
   assert.deepEqual(
     summary.exchanges.map((exchange) => exchange.entries.map((entry) => [entry.title, entry.html])),
@@ -322,7 +369,7 @@ test("the executive summary keeps the session's latest summary, the section it f
     ],
   );
   const restored = new QuestionBoard(board.snapshot(), board.sectionSnapshot(), board.summarySnapshot());
-  assert.equal(restored.getSummary().text, "## Export\nParquet with snappy.");
+  assert.equal(restored.getSummary().tickets[1].title, "Split readers by partition");
 });
 
 test("several options can be picked when the question allows it, options in an exclusive group cannot be picked together, and the agent's revision rewrites an open question", () => {
@@ -362,15 +409,15 @@ test("several options can be picked when the question allows it, options in an e
   board.finalize("Q1", board.choiceAnswer("Q1", [1]));
   assert.equal(board.get("Q1").answer, "B. JSON lines");
   assert.throws(
-    () => board.revise("Q1", { question: "x" }),
-    /Q1 is answered; undo the answer before rewording its question/,
-  );
-  assert.throws(
     () => board.revise("Q1", { options: [{ label: "CSV" }] }),
     /Q1 is answered with JSON lines; undo the answer before dropping it/,
   );
-  board.revise("Q1", { options: [{ label: "Avro" }, { label: "CSV" }, { label: "JSON lines" }] });
-  assert.equal(board.get("Q1").answer, "C. JSON lines");
+  // An answered question keeps the words it was answered to, and takes the new options beside them.
+  board.revise("Q1", { question: "x", options: [{ label: "Avro" }, { label: "CSV" }, { label: "JSON lines" }] });
+  assert.deepEqual(
+    [board.get("Q1").question, board.get("Q1").answer, board.get("Q1").thread.at(-1).text],
+    ["Which export file format?", "C. JSON lines", "revised: the options (kept its question: it is answered)"],
+  );
 });
 
 test("hiding answered questions hides a section whose questions are all answered, and keeps an answered parent above an open follow-up", () => {
@@ -559,6 +606,57 @@ test("the window page opens a question from the sidebar, marks what a waiting qu
   assert.deepEqual(resized, { grew: 100, shrunk: 38, header: true });
 });
 
+test("the window page's sidebar resizes by its edge and folds to a rail and back, and in a narrow window the page shrinks so a long code line scrolls inside its block", async (t) => {
+  const board = new QuestionBoard();
+  board.ask({
+    question: "Keep this call?",
+    example:
+      'const exported = await reports.table("orders").export({ format: "parquet", compression: "zstd", partitionBy: ["tenant", "day"] });',
+    section: "Export",
+  });
+  const win = open(pageHtml(), { hidden: true, width: 600, height: 500 });
+  t.after(() => win.close());
+  await new Promise((resolve) => win.on("ready", resolve));
+  const run = (js) => {
+    const message = new Promise((resolve) => win.once("message", resolve));
+    win.send(
+      `(async () => { const tick = () => new Promise((resolve) => setTimeout(resolve, 20)); ${js} })().catch((error) => glimpse.send({ error: String(error) }))`,
+    );
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`no answer to: ${js.slice(0, 80)}`)), 5000),
+    );
+    return Promise.race([message, timeout]);
+  };
+
+  win.send(`render(${JSON.stringify(pageState(board, view({ active: "Q1" })))})`);
+  const narrow = await run(`{
+    await tick();
+    glimpse.send({ overflow: document.documentElement.scrollWidth - innerWidth, codeScrolls: [...document.querySelectorAll("main pre")].some((pre) => pre.scrollWidth > pre.clientWidth) });
+  }`);
+  const resized = await run(`{
+    const sidebar = () => document.querySelector(".sidebar");
+    const edge = document.querySelector(".sidebar-splitter");
+    edge.dispatchEvent(new MouseEvent("mousedown", { clientX: 270, bubbles: true }));
+    document.dispatchEvent(new MouseEvent("mousemove", { clientX: 200 }));
+    document.dispatchEvent(new MouseEvent("mouseup", {}));
+    await tick();
+    const dragged = sidebar().offsetWidth;
+    edge.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await tick();
+    const restored = sidebar().offsetWidth;
+    document.querySelector(".sidebar-toggle").click();
+    await tick();
+    const rail = { sidebar: sidebar() === null, rail: document.querySelector(".sidebar-rail").offsetWidth < 50 };
+    document.querySelector(".sidebar-toggle").click();
+    await tick();
+    glimpse.send({ dragged, restored, rail, back: sidebar().offsetWidth });
+  }`);
+  win.close();
+
+  assert.deepEqual(narrow, { overflow: 0, codeScrolls: true });
+  assert.deepEqual(resized, { dragged: 200, restored: 270, rail: { sidebar: true, rail: true }, back: 270 });
+});
+
 test("the window page folds every earlier round to its time and summary, keeps an answered question while its page is open, replaces an answer with a new pick, and draws mermaid diagrams in a sandbox", async (t) => {
   const html = pageHtml();
   const board = new QuestionBoard();
@@ -571,7 +669,11 @@ test("the window page folds every earlier round to its time and summary, keeps a
   board.ask({ question: "Where do files land?" });
   board.addMessage("Q1", { from: "user", text: "which is smaller?", at: "2026-12-10T08:42:00.000Z" });
   board.addMessage("Q1", { from: "agent", text: "Parquet, by 4x." });
-  board.summarize("Q1", 1, "Asked which is smaller; agent said Parquet, by 4x.");
+  board.summarize(
+    "Q1",
+    1,
+    "Compared sizes on a million rows of the reports table; Parquet with zstd came out about four times smaller than CSV, so it stays the pick.",
+  );
   board.addMessage("Q1", { from: "user", text: "does CSV stream?" });
   board.addMessage("Q1", { from: "agent", text: "Yes, row by row." });
   board.finalize("Q1", "b");
@@ -601,6 +703,15 @@ test("the window page folds every earlier round to its time and summary, keeps a
     glimpse.send({
       rows: [...document.querySelectorAll(".sidebar .row")].map((row) => row.dataset.code),
       folded: [...document.querySelectorAll(".exchange-head")].map((head) => head.textContent),
+      layout: (() => {
+        const [, time, summary] = document.querySelector(".exchange-head").children;
+        const lineHeight = parseFloat(getComputedStyle(summary).lineHeight);
+        return {
+          timeWraps: getComputedStyle(time).whiteSpace,
+          cut: summary.scrollWidth > summary.clientWidth,
+          wraps: Math.round(summary.getBoundingClientRect().height / lineHeight) >= 2,
+        };
+      })(),
       open: [...document.querySelectorAll(".entry")].map((entry) => entry.textContent),
       checked: [...document.querySelectorAll("[data-pick]")].map((pick) => pick.checked),
       diagrams: [...document.querySelectorAll(".diagram iframe")].map((frame) => [
@@ -622,14 +733,21 @@ test("the window page folds every earlier round to its time and summary, keeps a
   );
   win.send(`render(${JSON.stringify(pageState(board, view({ active: "Q1" })))})`);
   const replaced = await run(`document.querySelector('[data-option="0"]').click()`);
-  const time = new Date("2026-12-10T08:42:00.000Z").toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const time = new Date("2026-12-10T08:42:00.000Z").toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
 
   assert.deepEqual(page, {
     rows: ["Q1", "Q2"],
     folded: [
-      `▸${time}·Asked which is smaller; agent said Parquet, by 4x.`,
-      `▸${new Date(board.get("Q1").thread[2].at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}·You · …`,
+      `▸${time}Compared sizes on a million rows of the reports table; Parquet with zstd came out about four times smaller than CSV, so it stays the pick.`,
+      `▸${new Date(board.get("Q1").thread[2].at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}You: …\nAgent: …`,
     ],
+    // The time never wraps, and the summary shows whole, its two lines one under the other.
+    layout: { timeWraps: "nowrap", cut: false, wraps: true },
     open: ["▾You answeredB. Parquet\n"],
     checked: [false, true],
     // No allow-scripts: a script in a diagram never runs, inside its frame or out of it.
@@ -708,7 +826,20 @@ test("the window page opens the summary from the top of the sidebar, shows when 
   const html = pageHtml();
   const board = new QuestionBoard();
   board.ask({ question: "Which format?", section: "Export" });
-  board.writeSummary("Parquet with **zstd**.", "Export");
+  board.writeSummary(
+    [
+      {
+        title: "Export the reports table",
+        url: "https://github.com/outputty/laygo/issues/1783",
+        problem: "Users cannot export the table they see.",
+        solution: "An export writes it as **Parquet** with zstd.",
+        before: "export(rows)",
+        after: 'export(rows, { format: "parquet" })',
+        language: "ts",
+      },
+    ],
+    "Export",
+  );
   const win = open(html, { hidden: true, width: 800, height: 600 });
   // A failed step must still close the window, or its process keeps the test run alive.
   t.after(() => win.close());
@@ -733,7 +864,13 @@ test("the window page opens the summary from the top of the sidebar, shows when 
     glimpse.send({
       title: document.querySelector("h1").textContent,
       updated: document.querySelector(".updated").textContent,
-      body: document.querySelector("article > .md").innerHTML,
+      ticket: [...document.querySelectorAll(".ticket")].map((ticket) => ({
+        title: ticket.querySelector("h2 span").textContent,
+        link: ticket.querySelector(".ticket-link")?.getAttribute("href"),
+        label: ticket.querySelector(".ticket-link")?.textContent,
+        parts: [...ticket.querySelectorAll(".grid > span")].map((label) => label.textContent),
+        code: [...ticket.querySelectorAll(".change pre")].map((block) => block.textContent),
+      })),
       selected: document.querySelector(".summary-link").classList.contains("selected"),
     });
   }`);
@@ -744,11 +881,77 @@ test("the window page opens the summary from the top of the sidebar, shows when 
   assert.deepEqual(opened, { action: "openSummary" });
   assert.deepEqual(page, {
     title: "Summary",
-    updated: `Updated ${new Date(board.getSummary().at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} after Export`,
-    body: "<p>Parquet with <strong>zstd</strong>.</p>\n",
+    updated: `Updated ${new Date(board.getSummary().at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })} after Export`,
+    ticket: [
+      {
+        title: "Export the reports table",
+        link: "https://github.com/outputty/laygo/issues/1783",
+        label: "#1783 ↗",
+        parts: ["Problem", "Solution"],
+        code: ["export(rows)", 'export(rows, { format: "parquet" })'],
+      },
+    ],
     selected: true,
   });
   assert.deepEqual(steer, { action: "steer", text: "use snappy everywhere" });
+});
+
+test("the window page draws an agent's choices as buttons, sends a click as the user's pick, collects several before Send, and locks a picked offer", async (t) => {
+  const html = pageHtml();
+  const board = new QuestionBoard();
+  board.ask({ question: "Which export format?", options: [{ label: "CSV" }, { label: "Parquet" }] });
+  board.addMessage("Q1", { from: "user", text: "there might be a third option, JSON lines" });
+  board.addMessage("Q1", { from: "agent", text: "Add JSON lines as option C and pick it?", choices: ["Yes", "No"] });
+  board.addMessage("Q1", {
+    from: "agent",
+    text: "Which should it also keep?",
+    choices: ["header row", "tenant column", "row count"],
+    multiple: true,
+  });
+  const win = open(html, { hidden: true, width: 800, height: 600 });
+  // A failed step must still close the window, or its process keeps the test run alive.
+  t.after(() => win.close());
+  await new Promise((resolve) => win.on("ready", resolve));
+  const nextMessage = () => new Promise((resolve) => win.once("message", resolve));
+  const run = async (js) => {
+    const message = nextMessage();
+    win.send(
+      `(async () => { const tick = () => new Promise((resolve) => setTimeout(resolve, 20)); ${js} })().catch((error) => glimpse.send({ error: String(error) }))`,
+    );
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`no answer to: ${js.slice(0, 80)}`)), 5000),
+    );
+    return Promise.race([message, timeout]);
+  };
+
+  win.send(`render(${JSON.stringify(pageState(board, view({ active: "Q1" })))})`);
+  const yes = await run(`await tick(); document.querySelector('[data-choices="1"] [data-choice="Yes"]').click()`);
+  const several = await run(`{
+    document.querySelector('[data-choices="2"] [data-choice="header row"]').click();
+    await tick();
+    document.querySelector('[data-choices="2"] [data-choice="row count"]').click();
+    await tick();
+    document.querySelector('[data-choices="2"] .send').click();
+  }`);
+  board.pickChoice(board.get("Q1").thread, 1, ["Yes"]);
+  win.send(`render(${JSON.stringify(pageState(board, view({ active: "Q1" })))})`);
+  const locked = await run(`{
+    await tick();
+    glimpse.send({
+      title: document.querySelector('[data-choices="1"]').closest(".entry").querySelector(".entry-head").textContent,
+      buttons: [...document.querySelectorAll('[data-choices="1"] .choice')].map((button) => [button.textContent, button.disabled, button.classList.contains("picked")]),
+    });
+  }`);
+
+  assert.deepEqual(yes, { action: "choose", code: "Q1", index: 1, picks: ["Yes"] });
+  assert.deepEqual(several, { action: "choose", code: "Q1", index: 2, picks: ["header row", "row count"] });
+  assert.deepEqual(locked, {
+    title: "▾Agent asks",
+    buttons: [
+      ["Yes", true, true],
+      ["No", true, false],
+    ],
+  });
 });
 
 test("the window page lays a question out as a report, its lead and example with no heading, each option as a subsection and then the discussion, and keeps an excluded option from being picked", async (t) => {
@@ -939,6 +1142,55 @@ test("a dropped question holds back no answer in its tree, and shows as dropped 
   assert.throws(() => board.drop("Q1", "x"), /Q1 is not open; only an open question can be dropped/);
 });
 
+test("an answer picks its options even when a label holds a semicolon, so the page checks them", () => {
+  const board = new QuestionBoard();
+  board.ask({
+    question: "How does a scope reach the engine?",
+    options: [{ label: "Drop s.engine(); hand the layer itself (Recommended)" }, { label: "Keep s.engine()" }],
+  });
+  board.ask({ question: "Which outputs?", options: [{ label: "CSV; quoted" }, { label: "JSON" }], multiple: true });
+  board.finalize("Q1", board.choiceAnswer("Q1", [0]));
+  board.finalize("Q2", board.choiceAnswer("Q2", [0, 1]));
+  board.ask({ question: "Own words?", options: [{ label: "CSV" }] });
+  board.finalize("Q3", "A. CSV but gzipped");
+
+  assert.deepEqual(
+    ["Q1", "Q2", "Q3"].map((code) => pageState(board, view({ active: code })).page.picked),
+    [[0], [0, 1], []],
+  );
+});
+
+test("an agent's choices show under its message as Agent asks, take one pick or several, and lock once picked", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which export format?", options: [{ label: "CSV" }, { label: "Parquet" }] });
+  board.addMessage("Q1", { from: "user", text: "there might be a third option, JSON lines" });
+  board.addMessage("Q1", { from: "agent", text: "Add JSON lines as option C and pick it?", choices: ["Yes", "No"] });
+  board.addMessage("Q1", {
+    from: "agent",
+    text: "Which should it also keep?",
+    choices: ["header row", "tenant column"],
+    multiple: true,
+  });
+  const thread = board.get("Q1").thread;
+
+  assert.throws(() => board.pickChoice(thread, 0, ["Yes"]), /that message offers no choices/);
+  assert.throws(() => board.pickChoice(thread, 1, ["Maybe"]), /pick one of: Yes, No/);
+  assert.throws(() => board.pickChoice(thread, 1, ["Yes", "No"]), /this offer takes one choice/);
+  board.pickChoice(thread, 1, ["Yes"]);
+  assert.throws(() => board.pickChoice(thread, 1, ["No"]), /already picked: Yes/);
+  board.pickChoice(thread, 2, ["header row", "tenant column"]);
+
+  const entries = pageState(board, view({ active: "Q1" })).page.exchanges.at(-1).entries;
+  assert.deepEqual(
+    entries.map((entry) => [entry.title, entry.index, entry.choices, entry.multiple, entry.picked]),
+    [
+      ["You", 0, undefined, undefined, undefined],
+      ["Agent asks", 1, ["Yes", "No"], undefined, ["Yes"]],
+      ["Agent asks", 2, ["header row", "tenant column"], true, ["header row", "tenant column"]],
+    ],
+  );
+});
+
 test("a follow-up goes at most two levels below a top question", () => {
   const board = new QuestionBoard();
   board.ask({ question: "Where does the rebuild run?" });
@@ -1019,7 +1271,9 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       thread.map((message) => message.text),
       ["answer: CSV", "answer: Parquet"],
     );
-    assert.ok(thread[0].summary.split(/\s+/).length <= 16, thread[0].summary);
+    // One line of what the round did, with no speaker and no ask-and-answer.
+    assert.equal(thread[0].summaryShape, "actions");
+    assert.doesNotMatch(thread[0].summary, /\n|^(You|Agent|Session):|\b(asked|answered)\b/i, thread[0].summary);
     // The summary knows its question, so it names the answer rather than guessing what was asked.
     assert.match(thread[0].summary, /CSV/i);
     assert.doesNotMatch(thread[0].summary, /not included|isn't included|missing|no question/i);
@@ -1090,7 +1344,7 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
   test("the session writes the executive summary and rewrites a section's preamble, which land in the stored set", async () => {
     const pi = startPi();
     pi.prompt(
-      "Call the ask tool once: question 'Which format?', section Export, not blocking. Then call revise_section with section Export and preamble exactly 'We add a Parquet export.' Then call write_summary with summary exactly 'Export: Parquet.' and after Export. Then say only DONE.",
+      "Call the ask tool once: question 'Which format?', section Export, not blocking. Then call revise_section with section Export and preamble exactly 'We add a Parquet export.' Then call write_summary with after Export and one ticket: title exactly 'Export', problem 'No export.', solution 'Parquet export.'. Then say only DONE.",
     );
     await pi.next(toolEnd("write_summary"));
     await pi.next(settled);
@@ -1104,7 +1358,7 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       .filter((entry) => entry.type === "custom" && entry.customType === "questions")
       .at(-1).data;
     assert.equal(stored.sections[0].preamble, "We add a Parquet export.");
-    assert.deepEqual([stored.summary.text, stored.summary.after], ["Export: Parquet.", "Export"]);
+    assert.deepEqual([stored.summary.tickets[0].title, stored.summary.after], ["Export", "Export"]);
   });
 
   test("the question's agent adds the user's own choice as an option and picks it, also on an answered question", async () => {
@@ -1122,7 +1376,10 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     pi.stop();
 
     const texts = thread.map((message) => message.text);
-    assert.ok(texts.includes("revised: the options"), JSON.stringify(texts));
+    assert.ok(
+      texts.some((text) => text.startsWith("revised: the options")),
+      JSON.stringify(texts),
+    );
     assert.match(
       texts.find((text) => text.startsWith("answered for you: ")),
       /^answered for you: C\. JSON lines/i,
@@ -1181,6 +1438,52 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     );
   });
 
+  test("the question's agent offers a yes or no choice when the user's reply would be a pick, and the window gets it", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool once: question 'Which export format?', options CSV and Parquet, not blocking. Then say only the code it returned.",
+    );
+    await pi.next(toolEnd("ask"));
+    await pi.next(settled);
+
+    pi.prompt("@Q1 There might be a third option, JSON lines, and I think I'd prefer it.");
+    const thread = await pi.waitForThread("Q1", (message) => Array.isArray(message.choices));
+    pi.stop();
+
+    const offer = thread.find((message) => Array.isArray(message.choices));
+    assert.equal(offer.from, "agent");
+    assert.ok(offer.choices.length >= 2 && offer.choices.length <= 5, JSON.stringify(offer.choices));
+    assert.ok(!thread.some((message) => /^answered for you: /.test(message.text)), "it asked before acting");
+  });
+
+  test("when answers reach the session it lists the tickets to build on the summary page, each as an executive summary, not a log of steps", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "We are adding a table export to a reports app. Call the ask tool once: question 'Which export format?', options CSV and Parquet, section Export, not blocking. Then say only DONE. Later, when an answer arrives, build nothing and run no commands in this empty folder: only act on the summary.",
+    );
+    await pi.next(settled);
+    pi.prompt("@Q1 b");
+    const written = await pi.next(toolEnd("write_summary"));
+    await pi.next(settled);
+    pi.stop();
+
+    const call = pi.records.find(
+      (record) => record.type === "tool_execution_start" && record.toolName === "write_summary",
+    );
+    assert.ok(!written.isError, textOf(written.result));
+    const tickets = call.args.tickets;
+    assert.ok(tickets.length >= 1, JSON.stringify(call.args));
+    assert.match(JSON.stringify(tickets), /Parquet/);
+    assert.ok(
+      tickets.every((ticket) => ticket.problem && ticket.solution),
+      JSON.stringify(tickets),
+    );
+    assert.doesNotMatch(
+      JSON.stringify(tickets),
+      /\b(I|we) (asked|answered|wrote|called)\b|the user (answered|picked|chose)/i,
+    );
+  });
+
   test("a line that starts with @Q1 goes to the question's agent, never to the session", async () => {
     const pi = startPi();
     pi.prompt(
@@ -1191,7 +1494,11 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     const runsBefore = pi.records.filter((record) => record.type === "agent_start").length;
 
     pi.prompt("@Q1 Which of CSV or Parquet opens in a spreadsheet? Answer in one word.");
-    const thread = await pi.waitForThread("Q1", (message) => message.from === "agent");
+    // The agent may revise the question first; its reply is the first agent message that is not a note.
+    const thread = await pi.waitForThread(
+      "Q1",
+      (message) => message.from === "agent" && !/^(revised|answered for you|could not): /.test(message.text),
+    );
     pi.stop();
 
     assert.equal(pi.records.filter((record) => record.type === "agent_start").length, runsBefore);
@@ -1199,7 +1506,12 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       [thread[0].from, thread[0].text],
       ["user", "Which of CSV or Parquet opens in a spreadsheet? Answer in one word."],
     );
-    assert.match(thread.at(-1).text, /CSV/);
+    assert.match(
+      thread.findLast(
+        (message) => message.from === "agent" && !/^(revised|answered for you|could not): /.test(message.text),
+      ).text,
+      /CSV/,
+    );
   });
 
   test("@Q1 b and the notes after it answer with option B, and the session hears the label and the notes", async () => {
