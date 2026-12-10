@@ -10,6 +10,8 @@ permissions:
   id-token: write
 
 jobs:
+  # A merge whose PR ran `changeset version` publishes to npm by OIDC, tags v<version> and creates the GitHub Release.
+  # A merge that still holds changesets opens a Version Packages PR instead.
   release:
     runs-on: ubuntu-latest
     steps:
@@ -22,9 +24,7 @@ jobs:
           registry-url: "https://registry.npmjs.org"
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - name: Create Release PR or publish
+      - name: Publish, tag and release
         uses: changesets/action@v2
         with:
           publish-script: pnpm release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
