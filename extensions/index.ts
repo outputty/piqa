@@ -6,15 +6,30 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
-import { QuestionAgent, QUESTION_AGENT_ENV } from "./agent.ts";
-import { QuestionBoard, type AskInput, type Question, type Revision } from "./board.ts";
-import { pageState, type PageMessage } from "./page.ts";
+import { QuestionAgent, QUESTION_AGENT_ENV, type AgentAnswer } from "./agent.ts";
+import {
+  DEFAULT_SECTION,
+  QuestionBoard,
+  type AnswerBy,
+  type AskInput,
+  type Question,
+  type Revision,
+  type Section,
+  type Summary,
+  type ThreadMessage,
+} from "./board.ts";
+import { pageState, SECTION_KEY, type PageMessage } from "./page.ts";
 import { readAddressed, readOptionAnswer, statusLine, type WindowState } from "./panel.ts";
 import { describeRecord, QuestionStore, type QuestionRecord } from "./store.ts";
+import { summarizeRound, summaryModel } from "./summary.ts";
 import { QuestionWindow } from "./window.ts";
 import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 
 const ENTRY_TYPE = "questions";
+/** The notes the extension writes into a thread as the agent's, which are not something the agent said. */
+const NOTE = /^(revised: |answered for you: |could not )/;
+/** The key of the summary page's steering among question codes, in the summaries being written. */
+const SUMMARY_KEY = "★summary";
 const WIDGET_KEY = "questions";
 /** Starts an answer in the user's own words: `@Q1 = JSON lines`. */
 const OWN_ANSWER = /^=\s*/;
@@ -40,8 +55,16 @@ class QuestionSession {
   private readonly agents = new Map<string, QuestionAgent>();
   private readonly thinking = new Set<string>();
   private readonly waiters = new Map<string, (answer: string) => void>();
+  /** The rounds whose summary is being written, as `Q1:2`, so a save while one runs starts no second. */
+  private readonly summarizing = new Set<string>();
+  /** The summaries run one after another, so a set with many closed rounds starts one pi at a time. */
+  private summaryQueue: Promise<void> = Promise.resolve();
   /** The question whose page is open in the window. */
   private active?: string;
+  /** The section whose page is open in the window, in place of a question's. */
+  private activeSection?: string;
+  /** Whether the executive summary's page is open in the window. */
+  private isSummaryOpen = false;
   private hideAnswered = false;
   private error?: string;
   private panelTui?: { requestRender(): void };
@@ -69,6 +92,7 @@ class QuestionSession {
     });
     this.registerAsk();
     this.registerReopen();
+    this.registerSteering();
     this.pi.on("input", async (event, ctx) => this.route(event.text, ctx));
     this.pi.registerCommand("questions", {
       description:
@@ -83,12 +107,14 @@ class QuestionSession {
       name: "ask",
       label: "Ask",
       description:
-        "Asks the user one question. It returns at once with the question's code, and the final answer arrives later as a message; with blocking: true it waits for the final answer and returns it.",
+        "Asks the user one question. It returns at once with the question's code, and the answer arrives later as a message once it and its follow-ups are answered; with blocking: true it waits for the final answer and returns it.",
       promptSnippet: "Ask the user a question without stopping your work",
       promptGuidelines: [
         "Keep question to one short sentence, the page's title, and put what it is about and why it is asked in description.",
         "Use ask for every question to the user, one call per question, with its own example and its options; give each option a context saying what exactly it does, with an example, and why it is suggested or not. Leave out an Other option: the user answers in their own words in the window's Ask box.",
         "Give each top question a short section, such as Export or Permissions, reusing an earlier question's section where it fits, so the window groups questions by topic; a follow-up stays in its parent's section.",
+        "Pass preamble with a section's first question, and again whenever its context changes, so the section's page opens with what the user needs to know.",
+        "Make each section unblock one piece of work on its own: an answer reaches you once its question and every follow-up under it are answered, and a section's last answer tells you to start that section's work while the user answers the rest.",
         "Pass parent to ask for a follow-up to an earlier question, so the questions form a tree; a follow-up goes at most two levels below a top question (Q1, Q1a, Q1aa).",
         "Set blocking in ask only when the next step cannot start without the answer; otherwise keep working.",
         'Set multiple in ask when the user may pick several options, and exclusive for options that cannot hold together, such as [["A", "B"]].',
@@ -119,6 +145,12 @@ class QuestionSession {
         ),
         section: Type.Optional(
           Type.String({ description: "The section the window lists the question under, such as Export" }),
+        ),
+        preamble: Type.Optional(
+          Type.String({
+            description:
+              "The section's preamble, markdown: the few plain lines a reader needs before its questions - what is being built, what is settled, why these questions. It replaces the section's earlier preamble",
+          }),
         ),
         parent: Type.Optional(Type.String({ description: "The code of the question this one follows, such as Q1" })),
         blocking: Type.Optional(Type.Boolean({ description: "Wait for the final answer before returning" })),
@@ -160,9 +192,88 @@ class QuestionSession {
           content: [
             {
               type: "text",
-              text: `${params.code} is open again${also}; each next final answer arrives as a message.`,
+              text: `${params.code} is open again${also}; each next answer arrives as a message once its follow-ups are answered.`,
             },
           ],
+          details: {},
+        };
+      },
+    });
+  }
+
+  /**
+   * Registers the tools the session keeps the executive summary with and acts on the user's steering: it rewrites the
+   * summary, an open question, or a section's preamble.
+   */
+  private registerSteering(): void {
+    this.pi.registerTool({
+      name: "write_summary",
+      label: "Write summary",
+      description:
+        "Rewrites the executive summary in the user's questions window: the decisions so far by section, what each spike found, and the questions still open. The user steers the whole solution from it.",
+      promptGuidelines: [
+        "Use write_summary after a section's work or spike is done, and after acting on the user's steering, so the summary always shows the decisions as they stand.",
+      ],
+      parameters: Type.Object({
+        summary: Type.String({
+          description: "The whole summary, markdown: decisions by section, spike findings, open questions",
+        }),
+        after: Type.Optional(
+          Type.String({ description: "The section whose finished work it follows, such as Export" }),
+        ),
+      }),
+      execute: async (_id, params: { summary: string; after?: string }) => {
+        this.board.writeSummary(params.summary, params.after);
+        this.save();
+        return {
+          content: [{ type: "text" as const, text: "The summary in the user's window is rewritten." }],
+          details: {},
+        };
+      },
+    });
+    this.pi.registerTool({
+      name: "revise_question",
+      label: "Revise question",
+      description:
+        "Rewrites an open question in the user's window, when the user's steering changes it: its title, description, example or options. Pass only what changes.",
+      parameters: Type.Object({
+        code: Type.String({ description: "The code of the question, such as Q2" }),
+        question: Type.Optional(Type.String({ description: "Its new title: one short sentence, markdown" })),
+        description: Type.Optional(Type.String({ description: "Its new lead under the title, markdown" })),
+        example: Type.Optional(Type.String({ description: "Its new end-to-end example, markdown" })),
+        options: Type.Optional(
+          Type.Array(
+            Type.Object({
+              label: Type.String(),
+              detail: Type.Optional(Type.String()),
+              context: Type.Optional(Type.String()),
+            }),
+            { description: "The whole new list of options, which replaces the old one" },
+          ),
+        ),
+      }),
+      execute: async (_id, { code, ...revision }: Revision & { code: string }) => {
+        this.board.revise(code, revision);
+        this.save();
+        return {
+          content: [{ type: "text" as const, text: `${code} is rewritten in the user's window.` }],
+          details: {},
+        };
+      },
+    });
+    this.pi.registerTool({
+      name: "revise_section",
+      label: "Revise section",
+      description: "Rewrites a section's preamble in the user's window, when the user's steering changes its context.",
+      parameters: Type.Object({
+        section: Type.String({ description: "The section, such as Export" }),
+        preamble: Type.String({ description: "Its new preamble, markdown" }),
+      }),
+      execute: async (_id, params: { section: string; preamble: string }) => {
+        this.board.revisePreamble(params.section, params.preamble);
+        this.save();
+        return {
+          content: [{ type: "text" as const, text: `Section ${params.section}'s preamble is rewritten.` }],
           details: {},
         };
       },
@@ -181,7 +292,7 @@ class QuestionSession {
         content: [
           {
             type: "text" as const,
-            text: `${question.code} asked. Keep working; its final answer arrives as a message.`,
+            text: `${question.code} asked. Keep working; its answer arrives as a message once it and its follow-ups are answered.`,
           },
         ],
         details: { code: question.code },
@@ -225,6 +336,7 @@ class QuestionSession {
       onReply: (text) => this.receive(code, text),
       onError: (message) => this.fail(code, message),
       onRevise: (revision) => this.revise(code, revision),
+      onAnswer: (answer) => this.answerFor(code, answer),
     });
     this.agents.set(code, agent);
     return agent;
@@ -250,6 +362,25 @@ class QuestionSession {
     this.save();
   }
 
+  /**
+   * Answers the question as its agent did on the user's word. The letters are read now, after any revision in the same
+   * turn; an answer the board refuses shows in the thread, since the agent already told the user it was sent.
+   */
+  private answerFor(code: string, given: AgentAnswer): void {
+    try {
+      this.board.requireAnswerable(code);
+      const picks = (given.options ?? []).map((letter) => letter.trim().toUpperCase().charCodeAt(0) - 65);
+      const answer = given.own?.trim() || this.board.choiceAnswer(code, picks);
+      this.answer(code, answer, given.notes, "agent");
+    } catch (error) {
+      this.board.addMessage(code, {
+        from: "agent",
+        text: `could not answer the question: ${(error as Error).message}`,
+      });
+      this.save();
+    }
+  }
+
   /** Shows an agent failure in the thread, where the user waits for its reply. */
   private fail(code: string, message: string): void {
     this.thinking.delete(code);
@@ -258,12 +389,97 @@ class QuestionSession {
     this.save();
   }
 
-  /** Records the final answer, ends the question's agent, and hands the answer to the session. */
-  private finalize(code: string, answer: string, notes?: string): void {
-    this.board.finalize(code, answer, notes);
-    this.agents.get(code)?.stop();
-    this.agents.delete(code);
-    this.thinking.delete(code);
+  /** Sends the user's message to a section's agent, starting it with the section's brief the first time. */
+  private sendToSection(name: string, text: string): void {
+    const ctx = this.requireContext();
+    const key = SECTION_KEY + name;
+    this.board.addSectionMessage(name, { from: "user", text });
+    this.save();
+    const existing = this.agents.get(key);
+    const agent = existing ?? this.startSectionAgent(name, ctx);
+    this.thinking.add(key);
+    this.refresh();
+    agent.send(existing ? text : this.sectionBrief(name, text, ctx));
+  }
+
+  /** Starts the agent of one section, which rewrites its preamble and its questions. */
+  private startSectionAgent(name: string, ctx: ExtensionContext): QuestionAgent {
+    const key = SECTION_KEY + name;
+    const say = (text: string) => this.board.addSectionMessage(name, { from: "agent", text });
+    const agent = new QuestionAgent({
+      cwd: ctx.cwd,
+      model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+      scope: "section",
+      onReply: (text) => {
+        this.thinking.delete(key);
+        say(text);
+        this.save();
+      },
+      onError: (message) => {
+        this.thinking.delete(key);
+        this.agents.delete(key);
+        say(message);
+        this.save();
+      },
+      onRevise: (revision) => this.reviseInSection(name, revision),
+      onReviseSection: (preamble) => {
+        this.board.revisePreamble(name, preamble);
+        this.save();
+      },
+      onAnswer: () => {},
+    });
+    this.agents.set(key, agent);
+    return agent;
+  }
+
+  /** Rewrites one of a section's questions as the section's agent asked; a refused revision shows in its discussion. */
+  private reviseInSection(name: string, { code, ...revision }: Revision & { code?: string }): void {
+    try {
+      // The tool requires a code, so a missing one is the agent skipping it.
+      if (!code) throw new Error("revise_question needs the code of the question to rewrite");
+      this.board.requireInSection(name, code);
+      this.board.revise(code, revision);
+    } catch (error) {
+      this.board.addSectionMessage(name, {
+        from: "agent",
+        text: `could not revise the question: ${(error as Error).message}`,
+      });
+    }
+    this.save();
+  }
+
+  /** Writes the brief a section's agent starts from: the preamble, the section's questions and the session's work. */
+  private sectionBrief(name: string, text: string, ctx: ExtensionContext): string {
+    const section = this.board.sectionOf(name);
+    const questions = this.board.questionsIn(name).map(({ question }) => {
+      const options = question.options.map((option, index) => `${String.fromCharCode(65 + index)}. ${option.label}`);
+      const state = question.status === "final" ? `answered: ${question.answer}` : "open";
+      return `${question.code}${question.parent ? ` (follows ${question.parent})` : ""}: ${question.question} [${state}]${options.length ? " - options " + options.join(", ") : ""}`;
+    });
+    return [
+      `You are the agent for section ${name}, a group of questions a pi session asked the user while it keeps working. Help the user understand the section: answer what they ask, explain its context, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user asks to expand or correct the section's context, rewrite its preamble with revise_section. When they ask to change one of its questions, rewrite it with revise_question and its code; only open questions in this section can change.`,
+      ...(section.preamble ? [`The section's preamble: ${section.preamble}`] : []),
+      `Its questions:\n${questions.join("\n")}`,
+      `What the asking session was doing:\n${this.sessionContext(ctx)}`,
+      ...(section.thread.length > 1
+        ? [
+            `The discussion so far:\n${section.thread
+              .slice(0, -1)
+              .map((message) => `${message.from}: ${message.text}`)
+              .join("\n")}`,
+          ]
+        : []),
+      `The user says: ${text}`,
+    ].join("\n\n");
+  }
+
+  /**
+   * Records the final answer and hands it to the session. The user's answer ends the question's agent; an answer the
+   * agent gave keeps it running, so it finishes telling the user what it did.
+   */
+  private finalize(code: string, answer: string, notes?: string, by: AnswerBy = "user"): void {
+    this.board.finalize(code, answer, notes, by);
+    if (by === "user") this.stopAgent(code);
     this.save();
     this.deliver(this.board.get(code));
   }
@@ -272,14 +488,45 @@ class QuestionSession {
   private deliver(question: Question): void {
     const waiter = this.waiters.get(question.code);
     this.waiters.delete(question.code);
-    if (waiter) return waiter(question.answer ?? "");
-    const discussion = question.thread.filter((message) => message.from === "agent").at(-1)?.text;
-    this.wake("question-final", [
-      `Final answer to ${question.code} (${question.question}): ${question.answer}`,
-      ...(question.notes ? [`The user's notes on it: ${question.notes}`] : []),
-      ...(discussion ? [`The question's agent last said: ${discussion.slice(0, CONTEXT_CHARS)}`] : []),
-      `Check it against what you know. If it conflicts with a fact, a principle or the code, call reopen_question with ${question.code} and why; otherwise go on with it.`,
-    ]);
+    // A blocking ask waits for this answer alone, so it never holds.
+    if (waiter) {
+      this.board.markSent([question.code]);
+      this.save();
+      return waiter(question.answer ?? "");
+    }
+    const ready = this.board.readyToSend(question.code);
+    // An answer whose follow-ups are open stays held; the session hears its whole tree at once.
+    if (ready.length === 0) return;
+    this.board.markSent(ready.map((answered) => answered.code));
+    this.save();
+    this.wake("question-final", this.releaseLines(ready, question.section ?? DEFAULT_SECTION));
+  }
+
+  /**
+   * Writes the message that hands a finished tree to the session: each answer with its notes and its agent's last
+   * words, and, when the tree was the last open part of its section, that the section's work can start.
+   */
+  private releaseLines(ready: Question[], section: string): string[] {
+    const isSectionDone = this.board.openInSection(section).length === 0;
+    return [
+      ...(ready.length > 1 ? [`${ready[0].code} and its follow-ups are answered:`] : []),
+      ...ready.flatMap((question) => {
+        const discussion = question.thread
+          .filter((message) => message.from === "agent" && !NOTE.test(message.text))
+          .at(-1)?.text;
+        return [
+          `Final answer to ${question.code} (${question.question}): ${question.answer}`,
+          ...(question.notes ? [`The user's notes on it: ${question.notes}`] : []),
+          ...(discussion ? [`The question's agent last said: ${discussion.slice(0, CONTEXT_CHARS)}`] : []),
+        ];
+      }),
+      `Check each against what you know. If one conflicts with a fact, a principle or the code, call reopen_question with its code and why; otherwise start the work these answers unblock, with a spike where one settles a fact, while the user answers the rest.`,
+      ...(isSectionDone
+        ? [
+            `Every question in section ${section} is answered. Start that section's work now, while the user answers the other sections. When that work, or its spike, is done, rewrite the summary with write_summary, after ${section}.`,
+          ]
+        : []),
+    ];
   }
 
   /**
@@ -306,11 +553,13 @@ class QuestionSession {
     // A blocked question neither opens, answers nor talks until the questions it waits for are answered.
     this.board.requireAnswerable(code);
     this.active = code;
+    this.activeSection = undefined;
+    this.isSummaryOpen = false;
     if (!rest) return this.openWindow();
-    if (OWN_ANSWER.test(rest)) return this.finalize(code, this.ownAnswer(rest));
+    if (OWN_ANSWER.test(rest)) return this.answer(code, this.ownAnswer(rest));
     // An option's letter first, such as `@Q1 B keep the old CSV too`, answers with that option and the notes after it.
     const picked = readOptionAnswer(this.board, code, rest);
-    if (picked) return this.finalize(code, String.fromCharCode(65 + picked.option), picked.notes);
+    if (picked) return this.answer(code, String.fromCharCode(65 + picked.option), picked.notes);
     this.send(code, rest);
   }
 
@@ -331,7 +580,7 @@ class QuestionSession {
   private brief(question: Question, text: string, ctx: ExtensionContext): string {
     const parent = question.parent ? this.board.get(question.parent) : undefined;
     return [
-      `You are the agent for question ${question.code}, asked by a pi session that keeps working while the user decides. Help the user decide: answer what they ask about this question, show examples, and run read-only checks or spikes that settle a fact. Edit no repo files. The user marks the answer final themselves. When the user's clarifying questions show that the question, its example or its options are unclear, incomplete or wrong, rewrite them with revise_question; the user is reading the question and sees the revision at once.`,
+      `You are the agent for question ${question.code}, asked by a pi session that keeps working while the user decides. Help the user decide: answer what they ask about this question, show examples, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user's clarifying questions show that the question, its example or its options are unclear, incomplete or wrong, rewrite them with revise_question, deleting wrong options; the user is reading the question and sees the revision at once. When the user's message states their choice, answer the question for them with answer_question; when their choice matches no option, offer to add it as a new option and answer once they agree.${question.status === "final" ? ` It is answered: ${question.answer}${question.notes ? " - " + question.notes : ""}; answer_question replaces that answer.` : ""}`,
       `Question ${question.code}: ${question.question}`,
       ...(question.description ? [`About it: ${question.description}`] : []),
       ...(question.example ? [`Example: ${question.example}`] : []),
@@ -388,22 +637,96 @@ class QuestionSession {
       | {
           data?: {
             questions?: Question[];
+            sections?: Section[];
+            summary?: Summary;
             hideAnswered?: boolean;
           };
         }
       | undefined;
-    this.board = new QuestionBoard(stored?.data?.questions ?? []);
+    this.board = new QuestionBoard(
+      stored?.data?.questions ?? [],
+      stored?.data?.sections ?? [],
+      stored?.data?.summary ?? { thread: [] },
+    );
     this.hideAnswered = stored?.data?.hideAnswered ?? false;
     this.active = undefined;
+    this.activeSection = undefined;
+    this.isSummaryOpen = false;
     this.panelTui = undefined;
     this.refresh();
   }
 
-  /** Stores the board in the session and redraws the status line and the window. */
+  /** Stores the board in the session, redraws the status line and the window, and summarizes finished rounds. */
   private save(): void {
-    this.pi.appendEntry(ENTRY_TYPE, { questions: this.board.snapshot(), ...this.viewState() });
+    this.pi.appendEntry(ENTRY_TYPE, {
+      questions: this.board.snapshot(),
+      sections: this.board.sectionSnapshot(),
+      summary: this.board.summarySnapshot(),
+      ...this.viewState(),
+    });
     this.store?.save(this.record());
     this.refresh();
+    this.summarizeRounds();
+  }
+
+  /**
+   * Starts a summary for every round that a later one closed and that has none yet: the window folds those rounds to
+   * their time and summary, and keeps only the latest open.
+   */
+  private summarizeRounds(): void {
+    const ctx = this.ctx;
+    // Summaries run in the session's folder on its models; before the session starts there is neither.
+    if (!ctx) return;
+    for (const { question } of this.board.tree()) {
+      const rounds = this.board.roundsOf(question.code).slice(0, -1);
+      for (const round of rounds.filter((round) => !round.messages[0].summary))
+        this.summarize(question.code, round.number, round.messages, ctx);
+    }
+    for (const round of this.board
+      .summaryRounds()
+      .slice(0, -1)
+      .filter((round) => !round.messages[0].summary))
+      this.summarize(SUMMARY_KEY, round.number, round.messages, ctx);
+    for (const section of this.board.sectionSnapshot()) {
+      const rounds = this.board.sectionRounds(section.name).slice(0, -1);
+      for (const round of rounds.filter((round) => !round.messages[0].summary))
+        this.summarize(SECTION_KEY + section.name, round.number, round.messages, ctx);
+    }
+  }
+
+  /** Names what a round is about, so its summary can name the question rather than guess at it. */
+  private subjectOf(code: string): string {
+    if (code === SUMMARY_KEY)
+      return "the executive summary page, where the user steers the whole solution and the session rewrites the summary";
+    if (code.startsWith(SECTION_KEY)) return `section ${code.slice(SECTION_KEY.length)} of the user's questions`;
+    const question = this.board.get(code);
+    const options = question.options.map((option, index) => `${String.fromCharCode(65 + index)}. ${option.label}`);
+    return `question ${code}, "${question.question}"${options.length ? ` (options ${options.join(", ")})` : ""}`;
+  }
+
+  /** Writes one round's summary in the background, and stores it once it arrives. */
+  private summarize(code: string, round: number, messages: ThreadMessage[], ctx: ExtensionContext): void {
+    const key = `${code}:${round}`;
+    // A summary already on its way would only be written twice.
+    if (this.summarizing.has(key)) return;
+    this.summarizing.add(key);
+    const available = ctx.modelRegistry.getAvailable().map((model) => `${model.provider}/${model.id}`);
+    const session = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+    this.summaryQueue = this.summaryQueue
+      .then(() =>
+        summarizeRound(messages, this.subjectOf(code), { cwd: ctx.cwd, model: summaryModel(available, session) }),
+      )
+      .then((summary) => {
+        this.summarizing.delete(key);
+        if (code === SUMMARY_KEY) this.board.summarizeSteer(round, summary);
+        else if (code.startsWith(SECTION_KEY))
+          this.board.summarizeSection(code.slice(SECTION_KEY.length), round, summary);
+        else this.board.summarize(code, round, summary);
+        this.save();
+      })
+      // A failed summary leaves the round's title on its folded line, which still says what it was; its key stays
+      // taken, so every later save does not start pi again for it.
+      .catch(() => {});
   }
 
   /** Describes this session's questions as the file the store keeps. */
@@ -416,6 +739,8 @@ class QuestionSession {
       cwd: sessionManager.getCwd(),
       updatedAt: new Date().toISOString(),
       questions: this.board.snapshot(),
+      sections: this.board.sectionSnapshot(),
+      summary: this.board.summarySnapshot(),
       ...this.viewState(),
     };
   }
@@ -468,7 +793,7 @@ class QuestionSession {
     // Two sets would collide on their codes, so a session with its own questions takes another set as context only.
     if (this.board.tree().length > 0)
       throw new Error("This session has questions of its own; use /questions context to read another set");
-    this.board = new QuestionBoard(record.questions);
+    this.board = new QuestionBoard(record.questions, record.sections ?? [], record.summary ?? { thread: [] });
     this.hideAnswered = record.hideAnswered ?? false;
     this.save();
     ctx.ui.notify(`Resumed ${record.questions.length} questions from ${record.sessionId}`, "info");
@@ -519,8 +844,12 @@ class QuestionSession {
 
   /** Describes the board and the view as the window draws them. */
   private page() {
+    const ctx = this.ctx;
     return pageState(this.board, {
       active: this.active,
+      activeSection: this.activeSection,
+      isSummaryOpen: this.isSummaryOpen,
+      sessionContext: this.activeSection && ctx ? this.sessionContext(ctx) : undefined,
       thinking: this.thinking,
       hideAnswered: this.hideAnswered,
       error: this.error,
@@ -568,10 +897,79 @@ class QuestionSession {
     if (message.action === "hideAnswered") return this.setHideAnswered(message.hide);
     if (message.action === "undo") return this.undo(message.code);
     if (message.action === "chat") return this.address(message.code, message.text);
+    if (message.action === "openSection") return this.openSection(message.name);
+    if (message.action === "chatSection") return this.sendToSection(message.name, message.text);
+    if (message.action === "openSummary") return this.openSummary();
+    if (message.action === "steer") return this.steer(message.text);
     this.board.requireAnswerable(message.code);
-    if (message.own !== undefined)
-      return this.finalize(message.code, this.ownAnswer("= " + message.own), message.notes);
-    this.finalize(message.code, this.board.choiceAnswer(message.code, message.options ?? []), message.notes);
+    if (message.own !== undefined) return this.answer(message.code, this.ownAnswer("= " + message.own), message.notes);
+    this.answer(message.code, this.board.choiceAnswer(message.code, message.options ?? []), message.notes);
+  }
+
+  /** Opens a section's page in the window. */
+  private openSection(name: string): void {
+    this.board.sectionOf(name);
+    this.activeSection = name;
+    this.active = undefined;
+    this.isSummaryOpen = false;
+    this.refresh();
+  }
+
+  /** Opens the executive summary's page in the window. */
+  private openSummary(): void {
+    this.isSummaryOpen = true;
+    this.active = undefined;
+    this.activeSection = undefined;
+    this.refresh();
+  }
+
+  /** Hands the user's steering from the summary page to the session, which owns the work it changes. */
+  private steer(text: string): void {
+    this.board.addSteer(text);
+    this.save();
+    this.wake("questions-steer", [
+      `The user steers the whole solution from the summary page: ${text}`,
+      "Act on it across the questions and your work: reopen answers it overturns with reopen_question, rewrite open questions with revise_question and section preambles with revise_section, ask new questions where needed, and correct the work built on what changed. Then rewrite the summary with write_summary.",
+    ]);
+  }
+
+  /** Answers an open question, or replaces the answer of an answered one. */
+  private answer(code: string, answer: string, notes?: string, by: AnswerBy = "user"): void {
+    if (this.board.get(code).status === "final") return this.change(code, answer, notes, by);
+    this.finalize(code, answer, notes, by);
+  }
+
+  /** Ends a question's agent, whose discussion is over once the user answers. */
+  private stopAgent(code: string): void {
+    this.agents.get(code)?.stop();
+    this.agents.delete(code);
+    this.thinking.delete(code);
+  }
+
+  /**
+   * Replaces the user's answer with a new one, as undoing and answering again would, but tells the session once: what
+   * the answer was, what it is now, and which answers that waited for it are open again.
+   */
+  private change(code: string, answer: string, notes?: string, by: AnswerBy = "user"): void {
+    const question = this.board.get(code);
+    const before = question.answer + (question.notes ? ` - ${question.notes}` : "");
+    const dependents = this.board.dependentsOf(code);
+    this.board.replace(code, answer, notes, by);
+    this.reopenDependents(code, dependents, "changed");
+    this.save();
+    // A held answer never reached the session, so the new one simply waits in its place.
+    if (question.delivery === "held") return;
+    this.tellChanged(this.board.get(code), before, dependents);
+  }
+
+  /** Wakes the session with a replaced answer, to correct the work built on the old one. */
+  private tellChanged(question: Question, before: string, dependents: string[]): void {
+    const after = question.answer + (question.notes ? ` - ${question.notes}` : "");
+    this.wake("question-changed", [
+      `The user changed their answer to ${question.code} (${question.question}) from: ${before}, to: ${after}`,
+      ...(dependents.length ? [`${dependents.join(", ")} waited for it and are open again.`] : []),
+      `The new answer is the user's decision and stands: do not reopen ${question.code} because it changed, only if it conflicts with a fact, a principle or the code. Reopen with reopen_question each other answer that relied on the old one and no longer holds, and correct the work built on the old answer.`,
+    ]);
   }
 
   /**
@@ -582,16 +980,19 @@ class QuestionSession {
     const question = this.board.get(code);
     const undone = question.answer + (question.notes ? ` - ${question.notes}` : "");
     const dependents = this.board.dependentsOf(code);
+    const wasHeld = question.delivery === "held";
     this.board.withdraw(code);
     this.reopenDependents(code, dependents);
     this.save();
+    // A held answer never reached the session, so there is nothing for it to correct.
+    if (wasHeld) return;
     this.tellUndone(question, undone, dependents);
   }
 
   /** Reopens the answered questions that waited for a question that is open again. */
-  private reopenDependents(code: string, dependents: string[]): void {
+  private reopenDependents(code: string, dependents: string[], what = "reopened"): void {
     // An answer given while this one stood may no longer hold, so the questions that waited for it open again too.
-    for (const dependent of dependents) this.board.reopen(dependent, `waits for ${code}, which was reopened`);
+    for (const dependent of dependents) this.board.reopen(dependent, `waits for ${code}, which was ${what}`);
   }
 
   /** Wakes the session with an undone answer, to correct what was built on it. */

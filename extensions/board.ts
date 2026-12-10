@@ -5,6 +5,10 @@ export type QuestionStatus = "open" | "final";
 export interface ThreadMessage {
   from: "user" | "agent" | "session";
   text: string;
+  /** When it was said, as an ISO time; a set stored before times were kept has none. */
+  at?: string;
+  /** On the message that opens a round: the round in at most 15 words, once it is written. */
+  summary?: string;
 }
 
 /** One choice the asking session offers, shown in the window as it was asked. */
@@ -34,15 +38,41 @@ export interface Question {
   /** Groups of option letters of which the user may pick at most one, such as `[["A", "B"]]`. */
   exclusive?: string[][];
   status: QuestionStatus;
+  /**
+   * Whether the session has the answer: `held` while a question in its tree is still open, `sent` once the whole
+   * tree is answered and the session was told. A set stored before answers were held has none, and counts as sent.
+   */
+  delivery?: "held" | "sent";
   answer?: string;
   /** What the user added to a picked option, such as "but keep the old CSV too". */
   notes?: string;
   thread: ThreadMessage[];
 }
 
+/** A section's own page: the preamble the session wrote for it and the user's discussion with its agent. */
+export interface Section {
+  name: string;
+  /** The context a reader needs for the section's questions, as markdown. */
+  preamble?: string;
+  thread: ThreadMessage[];
+}
+
+/** The executive summary the session keeps of the whole solution, and what the user said to steer it. */
+export interface Summary {
+  /** The decisions by section, what each spike found, and what is still open, as markdown. */
+  text?: string;
+  /** When the session last wrote it, as an ISO time. */
+  at?: string;
+  /** The section whose finished work it was last written after. */
+  after?: string;
+  thread: ThreadMessage[];
+}
+
 /** What the ask tool passes in; the board assigns the code. */
 export interface AskInput {
   question: string;
+  /** The context of the question's section, which replaces the section's preamble; a follow-up's is ignored. */
+  preamble?: string;
   description?: string;
   example?: string;
   options?: QuestionOption[];
@@ -63,6 +93,9 @@ export interface Revision {
   multiple?: boolean;
   exclusive?: string[][];
 }
+
+/** Who gave an answer: the user, or the question's agent on the user's word. */
+export type AnswerBy = "user" | "agent";
 
 /** The questions one question waits for: their codes, or `all` for every other question on the board. */
 export type WaitsFor = string[] | "all";
@@ -96,10 +129,56 @@ export const MAX_DEPTH = 2;
  */
 export class QuestionBoard {
   private readonly questions = new Map<string, Question>();
+  private readonly sections = new Map<string, Section>();
+  private summary: Summary;
 
-  /** Restores a board from the questions a session stored. */
-  constructor(snapshot: Question[] = []) {
+  /**
+   * Restores a board from the questions, sections and summary a session stored; a set stored before sections and the
+   * summary had pages has neither.
+   */
+  constructor(snapshot: Question[] = [], sections: Section[] = [], summary: Summary = { thread: [] }) {
     for (const question of snapshot) this.questions.set(question.code, question);
+    for (const section of sections) this.sections.set(section.name, section);
+    this.summary = summary;
+  }
+
+  /** Returns the executive summary and the user's steering. */
+  getSummary(): Summary {
+    return this.summary;
+  }
+
+  /** Replaces the executive summary with the session's new one, written after a section's work when one is named. */
+  writeSummary(text: string, after?: string): void {
+    this.summary.text = text;
+    this.summary.at = new Date().toISOString();
+    this.summary.after = after;
+    this.summary.thread.push({
+      from: "session",
+      text: `rewrote the summary${after ? ` after ${after}` : ""}`,
+      at: this.summary.at,
+    });
+  }
+
+  /** Adds what the user said to steer the whole solution, stamped with the time it was said. */
+  addSteer(text: string): void {
+    this.summary.thread.push({ from: "user", text, at: new Date().toISOString() });
+  }
+
+  /** Records the short summary of one round of the user's steering. */
+  summarizeSteer(round: number, summary: string): void {
+    const opening = this.summaryRounds()[round - 1]?.messages[0];
+    // A round can vanish when the user resumes another set while its summary is written.
+    if (opening) opening.summary = summary;
+  }
+
+  /** Splits the summary's steering into rounds, as a question's discussion is split. */
+  summaryRounds(): Round[] {
+    return splitRounds(this.summary.thread);
+  }
+
+  /** Returns the summary, for the session to store. */
+  summarySnapshot(): Summary {
+    return structuredClone(this.summary);
   }
 
   /**
@@ -137,7 +216,72 @@ export class QuestionBoard {
       thread: [],
     };
     this.questions.set(question.code, question);
+    // Only a top question names its section, so only its preamble describes it.
+    if (input.preamble && input.parent === undefined) this.sectionOf(question.section!).preamble = input.preamble;
     return question;
+  }
+
+  /**
+   * Returns a section's page: its preamble and discussion.
+   *
+   * Raises:
+   *   Error: when no question is in the section, since a section exists only through its questions.
+   */
+  sectionOf(name: string): Section {
+    // A name no question carries is a typo or a section of another session.
+    if (![...this.questions.values()].some((question) => question.section === name))
+      throw new Error(`no section ${name}; the board holds ${this.sectionNames().join(", ") || "none"}`);
+    if (!this.sections.has(name)) this.sections.set(name, { name, thread: [] });
+    return this.sections.get(name)!;
+  }
+
+  /** Lists the questions of a section, each follow-up under its parent, in the order they were asked. */
+  questionsIn(name: string): TreeRow[] {
+    return this.tree().filter((row) => row.question.section === name);
+  }
+
+  /** Adds a line to a section's discussion, stamped with the time it was said. */
+  addSectionMessage(name: string, message: ThreadMessage): void {
+    this.sectionOf(name).thread.push({ ...message, at: message.at ?? new Date().toISOString() });
+  }
+
+  /** Rewrites a section's preamble as its agent clarified it with the user, and notes it in the discussion. */
+  revisePreamble(name: string, preamble: string): void {
+    this.sectionOf(name).preamble = preamble;
+    this.addSectionMessage(name, { from: "agent", text: "revised: the preamble" });
+  }
+
+  /** Splits a section's discussion into rounds, as a question's is split. */
+  sectionRounds(name: string): Round[] {
+    return splitRounds(this.sectionOf(name).thread);
+  }
+
+  /** Records the short summary of one round of a section's discussion. */
+  summarizeSection(name: string, round: number, summary: string): void {
+    const opening = this.sectionRounds(name)[round - 1]?.messages[0];
+    // A round can vanish when the user resumes another set while its summary is written.
+    if (opening) opening.summary = summary;
+  }
+
+  /**
+   * Checks that a question is in a section, before the section's agent changes it.
+   *
+   * Raises:
+   *   Error: when the question is in another section, which the agent was not asked about.
+   */
+  requireInSection(name: string, code: string): void {
+    // A section's agent works on its own section; another section's questions are someone else's discussion.
+    if (this.get(code).section !== name) throw new Error(`${code} is not in section ${name}`);
+  }
+
+  /** Returns every section with a page, for the session to store. */
+  sectionSnapshot(): Section[] {
+    return structuredClone([...this.sections.values()]);
+  }
+
+  /** Lists the sections in the order their first question was asked. */
+  private sectionNames(): string[] {
+    return [...new Set([...this.questions.values()].map((question) => question.section ?? DEFAULT_SECTION))];
   }
 
   /**
@@ -173,17 +317,19 @@ export class QuestionBoard {
 
   /** Splits a question's thread into rounds: each message from the user or the session starts one. */
   roundsOf(code: string): Round[] {
-    return this.get(code).thread.reduce<Round[]>((rounds, message) => {
-      const startsRound = message.from !== "agent" || rounds.length === 0;
-      if (startsRound) return [...rounds, { number: rounds.length + 1, messages: [message] }];
-      rounds[rounds.length - 1].messages.push(message);
-      return rounds;
-    }, []);
+    return splitRounds(this.get(code).thread);
   }
 
-  /** Adds a line to a question's thread. */
+  /** Adds a line to a question's thread, stamped with the time it was said. */
   addMessage(code: string, message: ThreadMessage): void {
-    this.get(code).thread.push(message);
+    this.get(code).thread.push({ ...message, at: message.at ?? new Date().toISOString() });
+  }
+
+  /** Records the short summary of one round, on the message that opens it. */
+  summarize(code: string, round: number, summary: string): void {
+    const opening = this.roundsOf(code)[round - 1]?.messages[0];
+    // A round can vanish when the user resumes another set while its summary is written.
+    if (opening) opening.summary = summary;
   }
 
   /**
@@ -214,16 +360,33 @@ export class QuestionBoard {
    * Raises:
    *   Error: when the question is already final, since a second answer would hide which one the session acted on.
    */
-  finalize(code: string, answer: string, notes?: string): void {
+  finalize(code: string, answer: string, notes?: string, by: AnswerBy = "user"): void {
     const question = this.get(code);
     // The session acts on one final answer; reopening is how a question takes another.
     if (question.status === "final") throw new Error(`${code} is already answered: ${question.answer}`);
     this.requireAnswerable(code);
     const resolved = this.resolveAnswer(code, answer);
     question.status = "final";
+    question.delivery = "held";
     question.answer = resolved;
     question.notes = notes || undefined;
-    question.thread.push({ from: "user", text: `answer: ${resolved}${notes ? ` - ${notes}` : ""}` });
+    this.addMessage(code, answerMessage(resolved, notes, by));
+  }
+
+  /**
+   * Replaces the answer of an answered question with the user's new one, which its thread records as an answer.
+   *
+   * Raises:
+   *   Error: when the question is still open, since there is no answer to replace.
+   */
+  replace(code: string, answer: string, notes?: string, by: AnswerBy = "user"): void {
+    const question = this.get(code);
+    // An open question takes its first answer through finalize.
+    if (question.status === "open") throw new Error(`${code} has no answer to replace`);
+    const resolved = this.resolveAnswer(code, answer);
+    question.answer = resolved;
+    question.notes = notes || undefined;
+    this.addMessage(code, answerMessage(resolved, notes, by));
   }
 
   /**
@@ -237,9 +400,10 @@ export class QuestionBoard {
     // Only an answer the session has seen can be sent back.
     if (question.status === "open") throw new Error(`${code} is still open`);
     question.status = "open";
+    question.delivery = undefined;
     question.answer = undefined;
     question.notes = undefined;
-    question.thread.push({ from: "session", text: `reopened: ${why}` });
+    this.addMessage(code, { from: "session", text: `reopened: ${why}` });
   }
 
   /**
@@ -290,13 +454,50 @@ export class QuestionBoard {
    */
   revise(code: string, revision: Revision): void {
     const question = this.get(code);
-    // An answered question was answered as it stood; the user undoes the answer before it can change.
-    if (question.status === "final") throw new Error(`${code} is answered; undo the answer before revising it`);
     const options = revision.options ?? question.options;
     requireLetters(options, revision.exclusive ?? question.exclusive);
     const changed = Object.keys(revision).filter((key) => revision[key as keyof Revision] !== undefined);
+    if (question.status === "final") this.requireAnswerKept(question, changed, options);
+    const picked = this.pickedOptions(code).map((index) => question.options[index].label);
     Object.assign(question, Object.fromEntries(changed.map((key) => [key, revision[key as keyof Revision]])));
-    question.thread.push({ from: "agent", text: `revised: the ${changed.join(", ")}` });
+    // A kept pick may move to another letter, so the answer names it by its new one.
+    if (picked.length) question.answer = picked.map((label) => `${letterOf(options, label)}. ${label}`).join("; ");
+    this.addMessage(code, { from: "agent", text: `revised: the ${changed.join(", ")}` });
+  }
+
+  /**
+   * Reads the options an answer picked from its letters, `A. CSV; C. JSON`.
+   *
+   * Returns:
+   *   Their indexes, or none for an open question or an answer in the user's own words.
+   */
+  pickedOptions(code: string): number[] {
+    const question = this.get(code);
+    if (question.status !== "final" || !question.answer) return [];
+    const parts = question.answer.split("; ").map((part) => /^([A-Z])\. (.*)$/.exec(part));
+    // An answer in the user's own words is not a list of options, even when it starts like one.
+    if (parts.some((part) => !part || question.options[part[1].charCodeAt(0) - 65]?.label !== part[2])) return [];
+    return parts.map((part) => part![1].charCodeAt(0) - 65);
+  }
+
+  /**
+   * Checks that a revision of an answered question keeps its answer true: the words it was answered to stay, and
+   * every option it picked is still offered.
+   *
+   * Raises:
+   *   Error: naming what the user must undo first.
+   */
+  private requireAnswerKept(question: Question, changed: string[], options: QuestionOption[]): void {
+    const reworded = changed.filter((key) => ["question", "description", "example"].includes(key));
+    // The answer was given to the question as worded; new words need a new answer.
+    if (reworded.length)
+      throw new Error(`${question.code} is answered; undo the answer before rewording its ${reworded.join(", ")}`);
+    const dropped = this.pickedOptions(question.code)
+      .map((index) => question.options[index].label)
+      .filter((label) => !options.some((option) => option.label === label));
+    // An answer that picks an option no longer offered would name nothing.
+    if (dropped.length)
+      throw new Error(`${question.code} is answered with ${dropped.join(", ")}; undo the answer before dropping it`);
   }
 
   /**
@@ -336,13 +537,46 @@ export class QuestionBoard {
     const question = this.get(code);
     // Only an answer can be taken back.
     if (question.status === "open") throw new Error(`${code} has no answer to undo`);
-    question.thread.push({
+    this.addMessage(code, {
       from: "user",
       text: `withdrew: ${question.answer}${question.notes ? ` - ${question.notes}` : ""}`,
     });
     question.status = "open";
+    question.delivery = undefined;
     question.answer = undefined;
     question.notes = undefined;
+  }
+
+  /** Lists the open questions in the tree of a question's top question, which hold its answer back from the session. */
+  heldUntil(code: string): string[] {
+    return this.branch(this.get(this.rootOf(code)), 0)
+      .map((row) => row.question)
+      .filter((question) => question.status === "open")
+      .map((question) => question.code);
+  }
+
+  /**
+   * Lists the held answers in a question's tree that the session may now have: all of them once nothing in the tree
+   * is open, else none.
+   */
+  readyToSend(code: string): Question[] {
+    // An answer means little while the follow-ups that refine it are open, so the tree goes to the session whole.
+    if (this.heldUntil(code).length) return [];
+    return this.branch(this.get(this.rootOf(code)), 0)
+      .map((row) => row.question)
+      .filter((question) => question.delivery === "held");
+  }
+
+  /** Marks answers as told to the session. */
+  markSent(codes: string[]): void {
+    for (const code of codes) this.get(code).delivery = "sent";
+  }
+
+  /** Lists the open questions of a section, which keep its work from starting. */
+  openInSection(section: string): string[] {
+    return [...this.questions.values()]
+      .filter((question) => question.section === section && question.status === "open")
+      .map((question) => question.code);
   }
 
   /** Counts the open questions and the open ones a session waits on. */
@@ -379,6 +613,28 @@ export class QuestionBoard {
     if (parent === undefined) return `Q${siblings + 1}`;
     return parent + String.fromCharCode(FIRST_CHILD_LETTER + siblings);
   }
+}
+
+/** Splits a thread into rounds: each message from the user or the session starts one. */
+function splitRounds(thread: ThreadMessage[]): Round[] {
+  return thread.reduce<Round[]>((rounds, message) => {
+    const startsRound = message.from !== "agent" || rounds.length === 0;
+    if (startsRound) return [...rounds, { number: rounds.length + 1, messages: [message] }];
+    rounds[rounds.length - 1].messages.push(message);
+    return rounds;
+  }, []);
+}
+
+/** Names the letter an option has in a list, by its label. */
+function letterOf(options: QuestionOption[], label: string): string {
+  return String.fromCharCode(65 + options.findIndex((option) => option.label === label));
+}
+
+/** Writes an answer into a question's thread, as the user's or as the agent's on the user's word. */
+function answerMessage(answer: string, notes: string | undefined, by: AnswerBy): ThreadMessage {
+  const text = answer + (notes ? ` - ${notes}` : "");
+  if (by === "agent") return { from: "agent", text: `answered for you: ${text}` };
+  return { from: "user", text: `answer: ${text}` };
 }
 
 /**

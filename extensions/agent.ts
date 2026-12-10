@@ -1,10 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { Revision } from "./board.ts";
+import { AGENT_SCOPE_ENV } from "./revise.ts";
 
 /** The environment flag a question agent runs under, so it registers no questions panel of its own. */
 export const QUESTION_AGENT_ENV = "OUTPUTTY_QUESTION_AGENT";
-/** The extension that gives a question's agent its `revise_question` tool. */
+/** The extension that gives a question's agent its `revise_question` and `answer_question` tools. */
 const REVISE_EXTENSION = fileURLToPath(new URL("./revise.ts", import.meta.url));
 
 /** How a question agent is started and where its replies go. */
@@ -14,8 +15,21 @@ export interface QuestionAgentOptions {
   model?: string;
   onReply: (text: string) => void;
   onError: (message: string) => void;
-  /** Called with each revision the agent makes to its question with `revise_question`. */
-  onRevise: (revision: Revision) => void;
+  /** Which page the agent serves; a section's agent revises any of its questions and the section's preamble. */
+  scope?: "question" | "section";
+  /** Called with each revision the agent makes with `revise_question`; a section's agent names the question's code. */
+  onRevise: (revision: Revision & { code?: string }) => void;
+  /** Called with each new preamble a section's agent writes with `revise_section`. */
+  onReviseSection?: (preamble: string) => void;
+  /** Called when the agent answers its question for the user with `answer_question`. */
+  onAnswer: (answer: AgentAnswer) => void;
+}
+
+/** The answer a question's agent gives for the user: option letters or the user's own words, and their notes. */
+export interface AgentAnswer {
+  options?: string[];
+  own?: string;
+  notes?: string;
 }
 
 /**
@@ -57,7 +71,7 @@ export class QuestionAgent {
     const model = this.options.model ? ["--model", this.options.model] : [];
     const child = spawn("pi", ["--mode", "rpc", "--no-session", "-e", REVISE_EXTENSION, ...model], {
       cwd: this.options.cwd,
-      env: { ...process.env, [QUESTION_AGENT_ENV]: "1" },
+      env: { ...process.env, [QUESTION_AGENT_ENV]: "1", [AGENT_SCOPE_ENV]: this.options.scope ?? "question" },
       stdio: ["pipe", "pipe", "ignore"],
     });
     child.stdout?.setEncoding("utf8");
@@ -88,7 +102,7 @@ export class QuestionAgent {
       error?: string;
       message?: { role?: string; content?: { type: string; text?: string }[] };
       toolName?: string;
-      args?: Revision;
+      args?: Revision & AgentAnswer & { code?: string; preamble?: string };
     };
     try {
       record = JSON.parse(line);
@@ -102,6 +116,10 @@ export class QuestionAgent {
     // The tool itself only acknowledges; the revision takes effect here, in the session that owns the question.
     if (record.type === "tool_execution_start" && record.toolName === "revise_question" && record.args)
       this.options.onRevise(record.args);
+    if (record.type === "tool_execution_start" && record.toolName === "answer_question" && record.args)
+      this.options.onAnswer(record.args);
+    if (record.type === "tool_execution_start" && record.toolName === "revise_section" && record.args?.preamble)
+      this.options.onReviseSection?.(record.args.preamble);
     if (record.type === "agent_settled") this.finishReply();
   }
 

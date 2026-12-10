@@ -1,6 +1,17 @@
+import mermaid from "mermaid";
 import { render, type ComponentChildren } from "preact";
-import { useReducer } from "preact/hooks";
-import type { Breadcrumb, PageMessage, PageMessageEntry, PageQuestion, PageRow, PageState } from "../page.ts";
+import { useEffect, useReducer, useRef } from "preact/hooks";
+import type {
+  Breadcrumb,
+  PageExchange,
+  PageMessage,
+  PageMessageEntry,
+  PageQuestion,
+  PageRow,
+  PageSectionPage,
+  PageState,
+  PageSummaryPage,
+} from "../page.ts";
 
 declare global {
   interface Window {
@@ -16,12 +27,13 @@ interface Draft {
 }
 
 // What the page itself remembers between pushes from pi: each question's draft, folded rows and history entries, the
-// waiting question the pointer rests on, and the Ask box's height. Drafts survive every
-// update, so a reply landing mid-sentence loses nothing typed.
+// earlier rounds the user unfolded, the waiting question the pointer rests on, and the Ask box's height. Drafts
+// survive every update, so a reply landing mid-sentence loses nothing typed.
 const ui = {
   drafts: new Map<string, Draft>(),
   folded: new Set<string>(),
   collapsed: new Set<string>(),
+  unfoldedRounds: new Set<string>(),
   /** The waiting question the pointer rests on, whose unanswered questions are marked. */
   hovered: undefined as string | undefined,
   askHeight: 60,
@@ -32,6 +44,15 @@ const STATUS_TEXT = { open: "", blocking: "text-warn", waits: "text-muted", answ
 const FROM_BORDER = { user: "border-accent", agent: "border-ok", session: "border-warn" };
 const FROM_TEXT = { user: "text-accent", agent: "text-ok", session: "text-warn" };
 let refresh = () => {};
+let diagrams = 0;
+
+// Sandbox draws each diagram in a sandboxed frame, so HTML in a model-written label shows but no script in it reaches
+// the page, where it could answer questions in the user's name.
+mermaid.initialize({
+  startOnLoad: false,
+  securityLevel: "sandbox",
+  theme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "default",
+});
 
 const send = (message: PageMessage) => window.glimpse.send(message);
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
@@ -68,6 +89,10 @@ function App({ state }: { state: PageState }) {
         <main class="flex min-h-0 flex-col">
           {state.page ? (
             <Page key={state.page.code} question={state.page} />
+          ) : state.section ? (
+            <SectionPage key={"§" + state.section.name} section={state.section} />
+          ) : state.summary ? (
+            <SummaryPage summary={state.summary} />
           ) : (
             <div class="scroll flex-1 overflow-auto">
               <p class="measure pt-10 text-muted">Open a question from the sidebar.</p>
@@ -80,7 +105,27 @@ function App({ state }: { state: PageState }) {
 }
 
 /** Shows HTML that renderMarkdown escaped and filtered on the pi side; no other HTML reaches here. */
-const Markdown = ({ html }: { html: string }) => <div class="md" dangerouslySetInnerHTML={{ __html: html }} />;
+function Markdown({ html }: { html: string }) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    for (const block of box.current?.querySelectorAll<HTMLElement>("pre.mermaid:not([data-drawn])") ?? [])
+      drawDiagram(block);
+  }, [html]);
+  return <div ref={box} class="md" dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+/** Replaces a mermaid block's source with its diagram; a source mermaid cannot read stays, with the error under it. */
+async function drawDiagram(block: HTMLElement): Promise<void> {
+  const source = block.textContent ?? "";
+  block.dataset.drawn = "";
+  try {
+    const { svg } = await mermaid.render("diagram-" + diagrams++, source);
+    block.outerHTML = `<div class="diagram">${svg}</div>`;
+  } catch (error) {
+    block.insertAdjacentHTML("afterend", `<p class="diagram-error text-err text-sm"></p>`);
+    block.nextElementSibling!.textContent = "Diagram error: " + (error as Error).message;
+  }
+}
 const Part = ({ title, children }: { title: string; children: ComponentChildren }) => (
   <>
     <h2 class="part mt-9 mb-2.5 border-b border-line pb-1.5 text-2xl font-semibold">{title}</h2>
@@ -111,12 +156,29 @@ function Sidebar({ state }: { state: PageState }) {
   return (
     <>
       <div class="flex-1 overflow-auto px-2 py-2.5">
+        <div
+          class={cx(
+            "summary-link mb-2 flex cursor-pointer items-baseline gap-1.5 rounded-md px-2 py-0.5 font-semibold hover:bg-line",
+            state.isSummaryOpen && "selected bg-line",
+          )}
+          onClick={() => send({ action: "openSummary" })}
+        >
+          <span class="w-3 shrink-0 text-accent">★</span>
+          <span>Summary</span>
+        </div>
         {state.sections.length === 0 && (
           <p class="text-muted">{state.hideAnswered ? "Every question is answered." : "No questions yet."}</p>
         )}
         {state.sections.map((section) => (
           <>
-            <div class="section mx-1.5 mt-3.5 mb-1 text-xs font-semibold tracking-wider text-muted uppercase first:mt-0.5">
+            <div
+              class={cx(
+                "section mx-0 mt-3.5 mb-1 cursor-pointer rounded-md px-1.5 text-xs font-semibold tracking-wider text-muted uppercase first:mt-0.5 hover:bg-line hover:text-fg",
+                state.activeSection === section.name && "selected bg-line text-fg",
+              )}
+              data-section={section.name}
+              onClick={() => send({ action: "openSection", name: section.name })}
+            >
               {section.name}
             </div>
             {visible(section.rows).map((item) => (
@@ -187,6 +249,18 @@ function Row({
       <span class={cx("w-3 shrink-0", STATUS_TEXT[item.status] || "text-muted")}>{STATUS_MARK[item.status]}</span>
       <span class="font-bold">{item.code}</span>
       <span class={cx("flex-1 truncate", item.isContext && "text-muted")}>{item.question}</span>
+      {inTree && item.delivery && (
+        <span
+          class={cx(
+            "delivery shrink-0 text-xs whitespace-nowrap",
+            item.delivery.startsWith("sent back") ? "text-warn" : "text-muted",
+          )}
+          // The sidebar is narrow, so a long reason stays in the tooltip and the question's title keeps its room.
+          title={item.delivery}
+        >
+          {item.delivery.split(":")[0]}
+        </span>
+      )}
       {item.thinking && <span class="text-muted">…</span>}
       {!inTree && (
         <span class={cx("text-xs whitespace-nowrap", STATUS_TEXT[item.status] || "text-muted")}>{item.badge}</span>
@@ -223,9 +297,15 @@ function Page({ question }: { question: PageQuestion }) {
             </Part>
           )}
           <Part title="Discussion">
-            {question.history.length === 0 && <p class="text-muted">No discussion yet: ask its agent below.</p>}
-            {question.history.map((entry, index) => (
-              <Entry key={index} question={question} entry={entry} index={index} />
+            {question.exchanges.length === 0 && <p class="text-muted">No discussion yet: ask its agent below.</p>}
+            {question.exchanges.map((exchange, index) => (
+              <Exchange
+                key={index}
+                owner={question.code}
+                exchange={exchange}
+                index={index}
+                isLatest={index === question.exchanges.length - 1}
+              />
             ))}
             {question.thinking && <p class="text-muted">agent is thinking…</p>}
           </Part>
@@ -238,7 +318,126 @@ function Page({ question }: { question: PageQuestion }) {
           )}
         </article>
       </div>
-      <Composer question={question} />
+      <QuestionComposer question={question} />
+    </>
+  );
+}
+
+// The executive summary is the page the user steers the whole solution from: the session's summary of the decisions,
+// what the user said to steer it, and the Ask box, whose words go to the session itself.
+function SummaryPage({ summary }: { summary: PageSummaryPage }) {
+  const key = "★summary";
+  const submit = () => {
+    const text = draftOf(key).text.trim();
+    if (!text) return false;
+    send({ action: "steer", text });
+    return true;
+  };
+  return (
+    <>
+      <div class="scroll flex-1 overflow-auto">
+        <article class="measure pt-10 pb-12">
+          <h1 class="question mt-1 mb-1 text-[40px] leading-tight font-bold">Summary</h1>
+          <p class="updated mb-5 text-sm text-muted">
+            {summary.at
+              ? "Updated " + clock(summary.at) + (summary.after ? " after " + summary.after : "")
+              : "The session writes the summary once a section's work is done."}
+          </p>
+          {summary.html && <Markdown html={summary.html} />}
+          <Part title="Steering">
+            {summary.exchanges.length === 0 && (
+              <p class="text-muted">Nothing steered yet: tell the session below what to change across the solution.</p>
+            )}
+            {summary.exchanges.map((exchange, index) => (
+              <Exchange
+                key={index}
+                owner={key}
+                exchange={exchange}
+                index={index}
+                isLatest={index === summary.exchanges.length - 1}
+              />
+            ))}
+          </Part>
+        </article>
+      </div>
+      <Composer
+        draftKey={key}
+        placeholder="Steer the whole solution: the session changes its questions, sections and work · Enter sends"
+        submit={submit}
+      />
+    </>
+  );
+}
+
+// A section is a page too: the session's preamble, what the session was doing folded under it, the section's
+// questions as the sidebar lists them, and the discussion with the section's agent, with the Ask box below.
+function SectionPage({ section }: { section: PageSectionPage }) {
+  const key = "§" + section.name;
+  const draft = draftOf(key);
+  const submit = () => {
+    const text = draft.text.trim();
+    if (!text) return false;
+    send({ action: "chatSection", name: section.name, text });
+    return true;
+  };
+  return (
+    <>
+      <div class="scroll flex-1 overflow-auto">
+        <article class="measure pt-10 pb-12">
+          <nav class="breadcrumbs mb-2.5 text-[13px] text-muted">Section</nav>
+          <h1 class="question mt-1 mb-5 text-[40px] leading-tight font-bold">{section.name}</h1>
+          <div class="lead preamble mb-4 text-lg text-muted">
+            {section.preambleHtml ? (
+              <Markdown html={section.preambleHtml} />
+            ) : (
+              <p>No preamble yet: ask the section's agent below to write one.</p>
+            )}
+          </div>
+          {section.contextHtml && (
+            <div class="context my-2 text-sm">
+              <div
+                class="context-head flex cursor-pointer gap-1.5 text-muted select-none hover:text-fg"
+                onClick={() => toggle(ui.unfoldedRounds, key + ":context")}
+              >
+                <Caret open={ui.unfoldedRounds.has(key + ":context")} />
+                <span>Session context</span>
+              </div>
+              {ui.unfoldedRounds.has(key + ":context") && (
+                <div class="border-l-3 border-line pl-3">
+                  <Markdown html={section.contextHtml} />
+                </div>
+              )}
+            </div>
+          )}
+          <Part title="Questions">
+            {section.rows.map((row) => (
+              <Row key={row.code} item={row} />
+            ))}
+          </Part>
+          <Part title="Discussion">
+            {section.exchanges.length === 0 && (
+              <p class="text-muted">No discussion yet: ask the section's agent below.</p>
+            )}
+            {section.exchanges.map((exchange, index) => (
+              <Exchange
+                key={index}
+                owner={key}
+                exchange={exchange}
+                index={index}
+                isLatest={index === section.exchanges.length - 1}
+              />
+            ))}
+            {section.thinking && <p class="text-muted">agent is thinking…</p>}
+          </Part>
+        </article>
+      </div>
+      <Composer
+        draftKey={key}
+        placeholder={
+          "Ask the " + section.name + " section's agent: expand its context or change its questions · Enter sends"
+        }
+        submit={submit}
+      />
     </>
   );
 }
@@ -280,9 +479,50 @@ const Answered = ({ question }: { question: PageQuestion }) => (
   </div>
 );
 
+// Every round but the latest folds to one line, its time and summary, so the page shows the latest exchange first; a
+// click unfolds it to its entries.
+function Exchange({
+  owner,
+  exchange,
+  index,
+  isLatest,
+}: {
+  owner: string;
+  exchange: PageExchange;
+  index: number;
+  isLatest: boolean;
+}) {
+  const key = owner + ":" + index;
+  const isOpen = isLatest || ui.unfoldedRounds.has(key);
+  const entries = exchange.entries.map((entry, at) => (
+    <Entry key={at} owner={owner} entry={entry} index={index + "." + at} />
+  ));
+  if (isLatest) return <>{entries}</>;
+  return (
+    <div class={cx("exchange my-1.5", isOpen && "open")} data-exchange={index}>
+      <div
+        class="exchange-head flex cursor-pointer items-baseline gap-1.5 text-sm text-muted select-none hover:text-fg"
+        onClick={() => toggle(ui.unfoldedRounds, key)}
+      >
+        <Caret open={isOpen} />
+        {exchange.at && <span class="tabular-nums">{clock(exchange.at)}</span>}
+        {exchange.at && <span>·</span>}
+        <span class="truncate">{exchange.summary ?? fallbackSummary(exchange)}</span>
+      </div>
+      {isOpen && <div class="pl-3">{entries}</div>}
+    </div>
+  );
+}
+
+/** Writes an ISO time as the hour and minute it was, in the user's own time zone. */
+const clock = (at: string) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+/** Names a round whose summary is still being written by who opened it and what it was. */
+const fallbackSummary = (exchange: PageExchange) => exchange.entries[0].title + " · …";
+
 // Each entry says who spoke and what it was, and folds to its title line with a click on it.
-function Entry({ question, entry, index }: { question: PageQuestion; entry: PageMessageEntry; index: number }) {
-  const key = question.code + ":" + index;
+function Entry({ owner, entry, index }: { owner: string; entry: PageMessageEntry; index: string }) {
+  const key = owner + ":" + index;
   const isOpen = !ui.collapsed.has(key);
   return (
     <div
@@ -307,15 +547,32 @@ function Entry({ question, entry, index }: { question: PageQuestion; entry: Page
 // The option that keeps another from being picked: one in the same exclusive group that is already picked.
 function excluder(question: PageQuestion, index: number): number | undefined {
   const group = question.exclusive.find((members) => members.includes(index)) ?? [];
-  return [...draftOf(question.code).picks].find((pick) => pick !== index && group.includes(pick));
+  return [...checkedOptions(question)].find((pick) => pick !== index && group.includes(pick));
 }
 
-function togglePick(question: PageQuestion, index: number): void {
-  const picks = draftOf(question.code).picks;
-  // A question that takes one option swaps the pick rather than adding to it.
-  if (!picks.has(index) && !question.multiple) picks.clear();
-  toggle(picks, index);
+/**
+ * Picks an option: for a question that takes one, the click is the answer, with the Ask box's text as its notes, and a
+ * new pick replaces an earlier answer; a question that takes several collects picks until Enter.
+ */
+function pickOption(question: PageQuestion, index: number): void {
+  const draft = draftOf(question.code);
+  if (question.multiple) {
+    // An answered question starts from its answer, so a change adds to or drops from what was picked.
+    if (draft.picks.size === 0) for (const pick of question.picked) draft.picks.add(pick);
+    return toggle(draft.picks, index);
+  }
+  // Picking the option already answered changes nothing.
+  if (question.picked.includes(index)) return;
+  send({ action: "answer", code: question.code, options: [index], notes: draft.text.trim() || undefined });
+  draft.text = "";
+  refresh();
 }
+
+/** The options shown checked: those being picked, else those the answer picked. */
+const checkedOptions = (question: PageQuestion) => {
+  const picks = draftOf(question.code).picks;
+  return picks.size ? picks : new Set(question.picked);
+};
 
 // The options, each a subsection with its details in full, as a report lays out the choices before a decision. An
 // open question puts a pick box in each heading; an answered one shows the options as they were.
@@ -323,43 +580,41 @@ function Options({ question }: { question: PageQuestion }) {
   const groups = question.exclusive
     .map((group) => group.map((index) => question.options[index].letter).join(" and ") + " exclude each other")
     .join("; ");
-  const rule =
-    (question.multiple ? "Pick any options" : "Pick one option") +
-    (groups ? "; " + groups : "") +
-    ", then press Enter in the box below.";
+  const rule = question.multiple
+    ? "Pick any options" + (groups ? "; " + groups : "") + ", then press Enter in the box below."
+    : "Click an option to answer; what you typed in the box below goes with it as notes.";
+  const checked = checkedOptions(question);
   return (
     <>
-      {!question.answer && <p class="rule mt-1.5 text-sm text-muted">{rule}</p>}
+      <p class="rule mt-1.5 text-sm text-muted">{rule}</p>
       {question.options.map((option, index) => {
-        const isPicked = draftOf(question.code).picks.has(index);
-        const blocker = question.answer ? undefined : excluder(question, index);
+        const isPicked = checked.has(index);
+        const blocker = excluder(question, index);
         return (
           <section
             key={index}
             class={cx(
               "option -mx-3 my-3 rounded-md px-3 py-2",
-              !question.answer && blocker === undefined && "cursor-pointer hover:bg-panel",
+              blocker === undefined && "cursor-pointer hover:bg-panel",
               blocker !== undefined && "excluded opacity-45",
             )}
             data-option={index}
             onClick={(event) => {
               // The whole subsection picks the option, except a link in its details and an option another pick excludes.
-              if (question.answer || blocker !== undefined) return;
+              if (blocker !== undefined) return;
               if ((event.target as Element).closest("a")) return;
-              togglePick(question, index);
+              pickOption(question, index);
             }}
           >
             <h3 class={cx("flex items-baseline gap-2 text-xl font-semibold", isPicked && "text-accent")}>
-              {!question.answer && (
-                <input
-                  type={question.multiple ? "checkbox" : "radio"}
-                  class="cursor-pointer"
-                  data-pick={index}
-                  checked={isPicked}
-                  disabled={blocker !== undefined}
-                  title={blocker !== undefined ? "Unpick " + question.options[blocker].letter + " first" : undefined}
-                />
-              )}
+              <input
+                type={question.multiple ? "checkbox" : "radio"}
+                class="cursor-pointer"
+                data-pick={index}
+                checked={isPicked}
+                disabled={blocker !== undefined}
+                title={blocker !== undefined ? "Unpick " + question.options[blocker].letter + " first" : undefined}
+              />
               <span class="font-bold">{option.letter}.</span> {option.label}
               {blocker !== undefined && (
                 <span class="text-[13px] font-normal text-muted">excluded by {question.options[blocker].letter}</span>
@@ -376,7 +631,7 @@ function Options({ question }: { question: PageQuestion }) {
 
 // One box for everything said about a question: with options checked, Enter answers with them and the text as notes;
 // a line starting with = answers in the user's own words; anything else goes to the question's agent.
-function Composer({ question }: { question: PageQuestion }) {
+function QuestionComposer({ question }: { question: PageQuestion }) {
   const draft = draftOf(question.code);
   const submit = () => {
     const text = draft.text.trim();
@@ -384,21 +639,29 @@ function Composer({ question }: { question: PageQuestion }) {
       send({ action: "answer", code: question.code, options: [...draft.picks], notes: text || undefined });
     else if (text.startsWith("=")) send({ action: "answer", code: question.code, own: text.slice(1).trim() });
     else if (text) send({ action: "chat", code: question.code, text });
-    else return;
+    else return false;
+    return true;
+  };
+  const placeholder =
+    "Ask " +
+    question.code +
+    "'s agent, or start with = to answer in your own words · Enter sends" +
+    (question.multiple ? ", with the checked options as your answer" : "");
+  return <Composer draftKey={question.code} placeholder={placeholder} submit={submit} />;
+}
+
+// The Ask box every page ends with: Enter sends what the page's submit takes, Shift+Enter adds a line, and the draft
+// survives every update.
+function Composer({ draftKey, placeholder, submit }: { draftKey: string; placeholder: string; submit: () => boolean }) {
+  const draft = draftOf(draftKey);
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== "Enter" || event.shiftKey) return;
+    event.preventDefault();
+    if (!submit()) return;
     draft.text = "";
     draft.picks.clear();
     refresh();
   };
-  const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key !== "Enter" || event.shiftKey) return;
-    event.preventDefault();
-    submit();
-  };
-  const placeholder = question.answer
-    ? "Ask " + question.code + "'s agent · Enter sends"
-    : "Ask " +
-      question.code +
-      "'s agent, or start with = to answer in your own words · Enter sends, with the checked options as your answer";
   return (
     <div class="bottom shrink-0 border-t border-line bg-page">
       <Splitter />

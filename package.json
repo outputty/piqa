@@ -1,7 +1,7 @@
 {
   "name": "@outputty/piqa",
-  "version": "0.1.2",
-  "description": "Non-blocking Q&A extension for pi: ask, reopen_question, per-question agents, and a native Glimpse questions window.",
+  "version": "0.2.0",
+  "description": "Non-blocking Q&A extension for pi: ask, reopen_question, per-question and per-section agents, an executive summary to steer from, and a native Glimpse questions window.",
   "keywords": [
     "pi-package"
   ],
@@ -43,6 +43,7 @@
     "@earendil-works/pi-tui": "1.8.0",
     "@tailwindcss/cli": "^4.3.5",
     "esbuild": "^0.28.2",
+    "mermaid": "^12.4.1",
     "preact": "^11.3.0",
     "prettier": "^3.9.4",
     "tailwindcss": "^4.3.5"

@@ -2,10 +2,19 @@ import hljs from "highlight.js/lib/common";
 import { Marked, type Tokens } from "marked";
 import { DEFAULT_SECTION, type Question, type QuestionBoard, type ThreadMessage, type TreeRow } from "./board.ts";
 
+/** Marks a section's key among question codes, in the agents at work: `§Export` is the Export section's agent. */
+export const SECTION_KEY = "§";
+
 /** What the window shows besides the board: the open question, the agents at work and the filter. */
 export interface PageView {
   /** The question whose page is open; none shows the sidebar alone. */
   active?: string;
+  /** The section whose page is open, in place of a question's. */
+  activeSection?: string;
+  /** Whether the executive summary's page is open, in place of a question's or a section's. */
+  isSummaryOpen?: boolean;
+  /** What the asking session was doing, which a section's page shows folded under its preamble. */
+  sessionContext?: string;
   thinking: ReadonlySet<string>;
   hideAnswered: boolean;
   /** The last refusal, such as an answer to a question that waits for others, shown until the next change. */
@@ -20,6 +29,8 @@ export interface PageRow {
   status: "open" | "answered" | "blocking" | "waits";
   /** The answer and notes, or the questions it waits for. */
   badge: string;
+  /** What the session has of it: `held until Q1a`, `sent`, or `sent back: why`; none for an open question. */
+  delivery?: string;
   /** An answered parent kept only so an open follow-up keeps its place while answered questions are hidden. */
   isContext: boolean;
   thinking: boolean;
@@ -72,8 +83,22 @@ export interface PageQuestion {
   exclusive: number[][];
   answer?: string;
   notes?: string;
+  /** The options the answer picked, so the page shows them checked and a new pick replaces them. */
+  picked: number[];
   thinking: boolean;
-  history: PageMessageEntry[];
+  exchanges: PageExchange[];
+}
+
+/**
+ * One round of a question's discussion: a message from the user or the session and the agent's replies to it. Every
+ * round but the latest folds to one line, its time and summary.
+ */
+export interface PageExchange {
+  /** When the round opened, as an ISO time. */
+  at?: string;
+  /** The round in at most 15 words, once it is written. */
+  summary?: string;
+  entries: PageMessageEntry[];
 }
 
 /** One entry of a question's history, labelled by who said it and what it was. */
@@ -82,6 +107,24 @@ export interface PageMessageEntry {
   /** `You`, `You answered`, `You undid`, `Agent` or `Session reopened`. */
   title: string;
   html: string;
+}
+
+/** A section's page: the session's preamble, its context folded under it, the section's questions and its discussion. */
+export interface PageSectionPage {
+  name: string;
+  preambleHtml?: string;
+  contextHtml?: string;
+  rows: PageRow[];
+  thinking: boolean;
+  exchanges: PageExchange[];
+}
+
+/** The executive summary's page: the session's summary of the whole solution and the user's steering. */
+export interface PageSummaryPage {
+  html?: string;
+  at?: string;
+  after?: string;
+  exchanges: PageExchange[];
 }
 
 /** Everything the window draws, as the JSON its `render` function takes. */
@@ -93,6 +136,12 @@ export interface PageState {
   /** The open question's page. */
   page?: PageQuestion;
   active?: string;
+  /** The open section's page. */
+  section?: PageSectionPage;
+  activeSection?: string;
+  /** The executive summary's page, while it is open. */
+  summary?: PageSummaryPage;
+  isSummaryOpen: boolean;
   error?: string;
 }
 
@@ -102,7 +151,11 @@ export type PageMessage =
   | { action: "hideAnswered"; hide: boolean }
   | { action: "answer"; code: string; options?: number[]; own?: string; notes?: string }
   | { action: "undo"; code: string }
-  | { action: "chat"; code: string; text: string };
+  | { action: "chat"; code: string; text: string }
+  | { action: "openSection"; name: string }
+  | { action: "chatSection"; name: string; text: string }
+  | { action: "openSummary" }
+  | { action: "steer"; text: string };
 
 /**
  * Describes the board as the window draws it: the Questions tab's sections, answered questions left out when the user
@@ -120,13 +173,17 @@ export function pageState(board: QuestionBoard, view: PageView): PageState {
     sections: sectionsOf(board, view),
     page: view.active ? pageQuestion(board, board.get(view.active), view) : undefined,
     active: view.active,
+    section: view.activeSection ? sectionPage(board, view.activeSection, view) : undefined,
+    activeSection: view.activeSection,
+    summary: view.isSummaryOpen ? summaryPage(board) : undefined,
+    isSummaryOpen: view.isSummaryOpen ?? false,
     error: view.error,
   };
 }
 
 /** Groups the shown rows by section, each section where its first question was asked, and drops an empty one. */
 function sectionsOf(board: QuestionBoard, view: PageView): PageSection[] {
-  const rows = shownRows(board, board.tree(), view.hideAnswered);
+  const rows = shownRows(board, board.tree(), view);
   const sections = new Map<string, PageRow[]>();
   for (const row of rows) {
     const name = row.question.section ?? DEFAULT_SECTION;
@@ -135,11 +192,14 @@ function sectionsOf(board: QuestionBoard, view: PageView): PageSection[] {
   return [...sections].map(([name, sectionRows]) => ({ name, rows: sectionRows }));
 }
 
-/** Keeps every row, or, with answered ones hidden, the open ones and the parents above them for their place. */
-function shownRows(board: QuestionBoard, rows: TreeRow[], hideAnswered: boolean): TreeRow[] {
-  if (!hideAnswered) return rows;
+/**
+ * Keeps every row, or, with answered ones hidden, the open ones, the open page's question until the user leaves it,
+ * and the parents above them for their place.
+ */
+function shownRows(board: QuestionBoard, rows: TreeRow[], view: PageView): TreeRow[] {
+  if (!view.hideAnswered) return rows;
   const kept = new Set<string>();
-  for (const row of rows.filter((row) => row.question.status === "open")) {
+  for (const row of rows.filter((row) => row.question.status === "open" || row.question.code === view.active)) {
     for (let code: string | undefined = row.question.code; code !== undefined; code = board.get(code).parent)
       kept.add(code);
   }
@@ -156,6 +216,7 @@ function pageRow(board: QuestionBoard, row: TreeRow, view: PageView): PageRow {
     question: question.question,
     status: rowStatus(question, waiting),
     badge: rowBadge(question, waiting),
+    delivery: deliveryNote(board, question),
     isContext: view.hideAnswered && question.status === "final",
     thinking: view.thinking.has(question.code),
     rounds: board.roundsOf(question.code).length,
@@ -169,6 +230,17 @@ function rowStatus(question: Question, waiting: string[]): PageRow["status"] {
   if (question.status === "final") return "answered";
   if (waiting.length) return "waits";
   return question.blocking ? "blocking" : "open";
+}
+
+/** Says what the session has of a question's answer: held back by its open follow-ups, sent, or sent back with why. */
+function deliveryNote(board: QuestionBoard, question: Question): string | undefined {
+  const last = question.thread.at(-1);
+  if (question.status === "open")
+    return last?.from === "session" && last.text.startsWith("reopened: ")
+      ? "sent back: " + last.text.slice("reopened: ".length)
+      : undefined;
+  if (question.delivery !== "held") return "sent";
+  return "held until " + board.heldUntil(question.code).join(", ");
 }
 
 /** Writes a row's badge: the answer with its notes, the questions it waits for, or its state. */
@@ -203,8 +275,45 @@ function pageQuestion(board: QuestionBoard, question: Question, view: PageView):
     exclusive: (question.exclusive ?? []).map((group) => group.map((letter) => letter.charCodeAt(0) - 65)),
     answer: question.answer,
     notes: question.notes,
+    picked: board.pickedOptions(question.code),
     thinking: view.thinking.has(question.code),
-    history: question.thread.map(historyEntry),
+    exchanges: board.roundsOf(question.code).map((round) => ({
+      at: round.messages[0].at,
+      summary: round.messages[0].summary,
+      entries: round.messages.map(historyEntry),
+    })),
+  };
+}
+
+/** Describes a section's page, its preamble, context and discussion rendered to safe HTML. */
+function sectionPage(board: QuestionBoard, name: string, view: PageView): PageSectionPage {
+  const section = board.sectionOf(name);
+  return {
+    name,
+    preambleHtml: section.preamble ? renderMarkdown(section.preamble) : undefined,
+    contextHtml: view.sessionContext ? renderMarkdown(view.sessionContext) : undefined,
+    rows: board.questionsIn(name).map((row) => pageRow(board, row, view)),
+    thinking: view.thinking.has(SECTION_KEY + name),
+    exchanges: board.sectionRounds(name).map((round) => ({
+      at: round.messages[0].at,
+      summary: round.messages[0].summary,
+      entries: round.messages.map(historyEntry),
+    })),
+  };
+}
+
+/** Describes the executive summary's page, the summary rendered to safe HTML. */
+function summaryPage(board: QuestionBoard): PageSummaryPage {
+  const summary = board.getSummary();
+  return {
+    html: summary.text ? renderMarkdown(summary.text) : undefined,
+    at: summary.at,
+    after: summary.after,
+    exchanges: board.summaryRounds().map((round) => ({
+      at: round.messages[0].at,
+      summary: round.messages[0].summary,
+      entries: round.messages.map(historyEntry),
+    })),
   };
 }
 
@@ -221,6 +330,7 @@ const ENTRY_KINDS = [
   { prefix: "withdrew: ", title: "You undid" },
   { prefix: "reopened: ", title: "Session reopened" },
   { prefix: "revised: ", title: "Agent revised" },
+  { prefix: "answered for you: ", title: "Agent answered for you" },
 ];
 
 /** Labels one message of a thread by who said it and what it was, its words rendered to safe HTML. */
@@ -236,6 +346,8 @@ const markdown = new Marked({
     // Question text comes from a model; raw HTML in it could run script that answers questions in the user's name.
     html: ({ text }: Tokens.HTML | Tokens.Tag) => escapeHtml(text),
     code: ({ text, lang }: Tokens.Code) => {
+      // The window draws a mermaid block as a diagram from its source.
+      if (lang === "mermaid") return `<pre class="mermaid">${escapeHtml(text)}</pre>`;
       const language = lang && hljs.getLanguage(lang) ? lang : undefined;
       const body = language ? hljs.highlight(text, { language }).value : escapeHtml(text);
       return `<pre><code class="hljs">${body}</code></pre>`;
