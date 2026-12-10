@@ -1,5 +1,11 @@
 # @outputty/piqa
 
+## 0.8.0
+
+### Minor Changes
+
+- A section's agent does the section's work: at a section's last answer the session hands the checks and spikes to it with the new `section_work` tool, and its report comes back as a message. `ask` and `revise_question` refuse an example that imports a relative path.
+
 ## 0.7.0
 
 ### Minor Changes
