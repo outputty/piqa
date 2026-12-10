@@ -39,8 +39,14 @@ const ui = {
   askHeight: 60,
 };
 const SMALLEST_ASK = 38;
-const STATUS_MARK = { open: "○", blocking: "●", waits: "◌", answered: "✓" };
-const STATUS_TEXT = { open: "", blocking: "text-warn", waits: "text-muted", answered: "text-ok" };
+const STATUS_MARK = { open: "○", blocking: "●", waits: "◌", answered: "✓", dropped: "–" };
+const STATUS_TEXT = {
+  open: "",
+  blocking: "text-warn",
+  waits: "text-muted",
+  answered: "text-ok",
+  dropped: "text-muted",
+};
 const FROM_BORDER = { user: "border-accent", agent: "border-ok", session: "border-warn" };
 const FROM_TEXT = { user: "text-accent", agent: "text-ok", session: "text-warn" };
 let refresh = () => {};

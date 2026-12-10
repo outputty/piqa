@@ -4,6 +4,7 @@
 
 ### Patch Changes
 
+- `drop_question` lets the session drop an open question a newer one replaced; a dropped question holds back no answer in its tree, and the tool hands over the answers it released.
 - Follow-ups that wait for their parent wait for it alone, so siblings no longer wait for each other and never open; `ask` refuses a question whose waits would loop back to it.
 - An example written as plain code shows as a code block with its lines kept, rather than one paragraph; an example that fences its own code renders as written.
 

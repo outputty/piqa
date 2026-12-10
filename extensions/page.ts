@@ -26,7 +26,7 @@ export interface PageRow {
   code: string;
   depth: number;
   question: string;
-  status: "open" | "answered" | "blocking" | "waits";
+  status: "open" | "answered" | "blocking" | "waits" | "dropped";
   /** The answer and notes, or the questions it waits for. */
   badge: string;
   /** What the session has of it: `held until Q1a`, `sent`, or `sent back: why`; none for an open question. */
@@ -228,6 +228,7 @@ function pageRow(board: QuestionBoard, row: TreeRow, view: PageView): PageRow {
 /** Names a row's state: answered, waiting for others, blocking the session, or open. */
 function rowStatus(question: Question, waiting: string[]): PageRow["status"] {
   if (question.status === "final") return "answered";
+  if (question.status === "dropped") return "dropped";
   if (waiting.length) return "waits";
   return question.blocking ? "blocking" : "open";
 }
@@ -239,12 +240,14 @@ function deliveryNote(board: QuestionBoard, question: Question): string | undefi
     return last?.from === "session" && last.text.startsWith("reopened: ")
       ? "sent back: " + last.text.slice("reopened: ".length)
       : undefined;
+  if (question.status === "dropped") return "dropped: " + (last?.text.replace(/^dropped: /, "") ?? "");
   if (question.delivery !== "held") return "sent";
   return "held until " + board.heldUntil(question.code).join(", ");
 }
 
 /** Writes a row's badge: the answer with its notes, the questions it waits for, or its state. */
 function rowBadge(question: Question, waiting: string[]): string {
+  if (question.status === "dropped") return "dropped";
   if (question.status === "final") return "✓ " + question.answer + (question.notes ? " · " + question.notes : "");
   if (waiting.length) return "waits for " + waiting.join(", ");
   return question.blocking ? "BLOCKING" : "open";
@@ -338,6 +341,7 @@ const ENTRY_KINDS = [
   { prefix: "answer: ", title: "You answered" },
   { prefix: "withdrew: ", title: "You undid" },
   { prefix: "reopened: ", title: "Session reopened" },
+  { prefix: "dropped: ", title: "Session dropped" },
   { prefix: "revised: ", title: "Agent revised" },
   { prefix: "answered for you: ", title: "Agent answered for you" },
 ];

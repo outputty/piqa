@@ -93,6 +93,7 @@ class QuestionSession {
     this.registerAsk();
     this.registerReopen();
     this.registerSteering();
+    this.registerDrop();
     this.pi.on("input", async (event, ctx) => this.route(event.text, ctx));
     this.pi.registerCommand("questions", {
       description:
@@ -279,6 +280,35 @@ class QuestionSession {
           content: [{ type: "text" as const, text: `Section ${params.section}'s preamble is rewritten.` }],
           details: {},
         };
+      },
+    });
+  }
+
+  /**
+   * Registers the tool the session drops a question it no longer needs with, such as one a newer question replaced.
+   * Its result hands over the answers the dropped question was holding back.
+   */
+  private registerDrop(): void {
+    this.pi.registerTool({
+      name: "drop_question",
+      label: "Drop question",
+      description:
+        "Drops an open question you no longer need, such as one a newer question replaced, with why. An answer reaches you only once its question and every follow-up under it are answered or dropped, so an open question you replaced holds back the user's answers in its tree; the result returns any answers it released.",
+      promptGuidelines: [
+        "Use drop_question on an earlier question as soon as a newer one replaces it, so the user's answers in its tree reach you.",
+      ],
+      parameters: Type.Object({ code: Type.String(), why: Type.String() }),
+      execute: async (_id, params: { code: string; why: string }) => {
+        this.board.drop(params.code, params.why);
+        const ready = this.board.readyToSend(params.code);
+        this.board.markSent(ready.map((question) => question.code));
+        this.save();
+        const released = ready.length
+          ? this.releaseLines(ready, this.board.get(params.code).section ?? DEFAULT_SECTION)
+          : [
+              `${params.code} is dropped; ${this.board.heldUntil(params.code).join(", ") || "nothing else"} still open in its tree.`,
+            ];
+        return { content: [{ type: "text" as const, text: released.join("\n") }], details: {} };
       },
     });
   }

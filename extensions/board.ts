@@ -1,5 +1,5 @@
-/** Whether a question still waits for the user's final answer. */
-export type QuestionStatus = "open" | "final";
+/** Whether a question still waits for the user's final answer, has one, or was dropped by the session that asked it. */
+export type QuestionStatus = "open" | "final" | "dropped";
 
 /** One line of a question's thread: the user, the question's agent, or the session that asked it. */
 export interface ThreadMessage {
@@ -583,6 +583,21 @@ export class QuestionBoard {
     question.delivery = undefined;
     question.answer = undefined;
     question.notes = undefined;
+  }
+
+  /**
+   * Drops an open question the session no longer needs, such as one a newer question replaced, so it holds back no
+   * answer in its tree; its thread says why.
+   *
+   * Raises:
+   *   Error: when the question is not open, since only an unanswered question can be dropped.
+   */
+  drop(code: string, why: string): void {
+    const question = this.get(code);
+    // An answered question is the user's decision; the session sends it back with reopen_question instead.
+    if (question.status !== "open") throw new Error(`${code} is not open; only an open question can be dropped`);
+    question.status = "dropped";
+    this.addMessage(code, { from: "session", text: `dropped: ${why}` });
   }
 
   /** Lists the open questions in the tree of a question's top question, which hold its answer back from the session. */

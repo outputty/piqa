@@ -919,6 +919,26 @@ test("follow-ups that wait for their parent wait for it alone, not for each othe
   assert.throws(() => board.ask({ question: "Before the rest?", waitsFor: ["Q3"] }), /Q4 would wait for itself/);
 });
 
+test("a dropped question holds back no answer in its tree, and shows as dropped with why", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which reader?" });
+  board.ask({ question: "Old: where does the call sit?", parent: "Q1" });
+  board.ask({ question: "New: where does the call sit?", parent: "Q1" });
+  board.finalize("Q1", "the kernel's");
+  board.finalize("Q1b", "on the layer");
+
+  assert.deepEqual(board.readyToSend("Q1"), []);
+  board.drop("Q1a", "replaced by Q1b");
+  assert.deepEqual(
+    board.readyToSend("Q1").map((question) => question.code),
+    ["Q1", "Q1b"],
+  );
+  const row = pageState(board, view()).sections[0].rows.find((row) => row.code === "Q1a");
+  assert.deepEqual([row.status, row.delivery], ["dropped", "dropped: replaced by Q1b"]);
+  assert.deepEqual(board.countOpen(), { open: 0, blocking: 0 });
+  assert.throws(() => board.drop("Q1", "x"), /Q1 is not open; only an open question can be dropped/);
+});
+
 test("a follow-up goes at most two levels below a top question", () => {
   const board = new QuestionBoard();
   board.ask({ question: "Where does the rebuild run?" });
@@ -1108,6 +1128,29 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       /^answered for you: C\. JSON lines/i,
     );
     assert.ok(!texts.some((text) => text.startsWith("could not")), JSON.stringify(texts));
+  });
+
+  test("dropping a replaced question hands the session the answers it was holding back", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool three times, not blocking, one after the other: question 'Which format?'; then question 'Old: which codec?' with parent Q1; then question 'New: which codec?' with parent Q1. Then say only DONE.",
+    );
+    await pi.next(settled);
+    pi.prompt("@Q1 = Parquet");
+    await pi.waitForThread("Q1", (message) => message.text === "answer: Parquet");
+    pi.prompt("@Q1b = zstd");
+    await pi.waitForThread("Q1b", (message) => message.text === "answer: zstd");
+    const woke = pi.records.filter((record) => record.type === "message_end" && record.message.role === "custom");
+    pi.prompt(
+      "Q1b replaces Q1a. Drop Q1a with drop_question, why 'replaced by Q1b', then say only what the tool returned.",
+    );
+    const dropped = await pi.next(toolEnd("drop_question"));
+    await pi.next(settled);
+    pi.stop();
+
+    assert.equal(woke.length, 0);
+    assert.match(textOf(dropped.result), /Final answer to Q1 \(Which format\?\): Parquet/);
+    assert.match(textOf(dropped.result), /Final answer to Q1b \(New: which codec\?\): zstd/);
   });
 
   test("a line that starts with @Q1 goes to the question's agent, never to the session", async () => {
