@@ -2,15 +2,13 @@ import hljs from "highlight.js/lib/common";
 import { Marked, type Tokens } from "marked";
 import {
   DEFAULT_SECTION,
+  SECTION_KEY,
   type Question,
   type QuestionBoard,
   type ThreadMessage,
   type TicketSummary,
   type TreeRow,
 } from "./board.ts";
-
-/** Marks a section's key among question codes, in the agents at work: `§Export` is the Export section's agent. */
-export const SECTION_KEY = "§";
 
 /** What the window shows besides the board: the open question, the agents at work and the filter. */
 export interface PageView {
