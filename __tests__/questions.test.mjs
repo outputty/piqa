@@ -571,7 +571,11 @@ test("the window page folds every earlier round to its time and summary, keeps a
   board.ask({ question: "Where do files land?" });
   board.addMessage("Q1", { from: "user", text: "which is smaller?", at: "2026-12-10T08:42:00.000Z" });
   board.addMessage("Q1", { from: "agent", text: "Parquet, by 4x." });
-  board.summarize("Q1", 1, "Asked which is smaller; agent said Parquet, by 4x.");
+  board.summarize(
+    "Q1",
+    1,
+    "You: Asked which format is smaller on a million rows of the reports table.\nAgent: Parquet with zstd, about four times smaller than CSV on the sample.",
+  );
   board.addMessage("Q1", { from: "user", text: "does CSV stream?" });
   board.addMessage("Q1", { from: "agent", text: "Yes, row by row." });
   board.finalize("Q1", "b");
@@ -601,6 +605,15 @@ test("the window page folds every earlier round to its time and summary, keeps a
     glimpse.send({
       rows: [...document.querySelectorAll(".sidebar .row")].map((row) => row.dataset.code),
       folded: [...document.querySelectorAll(".exchange-head")].map((head) => head.textContent),
+      layout: (() => {
+        const [, time, summary] = document.querySelector(".exchange-head").children;
+        const lineHeight = parseFloat(getComputedStyle(summary).lineHeight);
+        return {
+          timeWraps: getComputedStyle(time).whiteSpace,
+          cut: summary.scrollWidth > summary.clientWidth,
+          bothLines: Math.round(summary.getBoundingClientRect().height / lineHeight) >= 2,
+        };
+      })(),
       open: [...document.querySelectorAll(".entry")].map((entry) => entry.textContent),
       checked: [...document.querySelectorAll("[data-pick]")].map((pick) => pick.checked),
       diagrams: [...document.querySelectorAll(".diagram iframe")].map((frame) => [
@@ -622,14 +635,21 @@ test("the window page folds every earlier round to its time and summary, keeps a
   );
   win.send(`render(${JSON.stringify(pageState(board, view({ active: "Q1" })))})`);
   const replaced = await run(`document.querySelector('[data-option="0"]').click()`);
-  const time = new Date("2026-12-10T08:42:00.000Z").toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const time = new Date("2026-12-10T08:42:00.000Z").toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
 
   assert.deepEqual(page, {
     rows: ["Q1", "Q2"],
     folded: [
-      `▸${time}·Asked which is smaller; agent said Parquet, by 4x.`,
-      `▸${new Date(board.get("Q1").thread[2].at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}·You · …`,
+      `▸${time}You: Asked which format is smaller on a million rows of the reports table.\nAgent: Parquet with zstd, about four times smaller than CSV on the sample.`,
+      `▸${new Date(board.get("Q1").thread[2].at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}You: …\nAgent: …`,
     ],
+    // The time never wraps, and the summary shows whole, its two lines one under the other.
+    layout: { timeWraps: "nowrap", cut: false, bothLines: true },
     open: ["▾You answeredB. Parquet\n"],
     checked: [false, true],
     // No allow-scripts: a script in a diagram never runs, inside its frame or out of it.
@@ -744,7 +764,7 @@ test("the window page opens the summary from the top of the sidebar, shows when 
   assert.deepEqual(opened, { action: "openSummary" });
   assert.deepEqual(page, {
     title: "Summary",
-    updated: `Updated ${new Date(board.getSummary().at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} after Export`,
+    updated: `Updated ${new Date(board.getSummary().at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })} after Export`,
     body: "<p>Parquet with <strong>zstd</strong>.</p>\n",
     selected: true,
   });
@@ -1037,7 +1057,9 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       thread.map((message) => message.text),
       ["answer: CSV", "answer: Parquet"],
     );
-    assert.ok(thread[0].summary.split(/\s+/).length <= 16, thread[0].summary);
+    // One line per speaker, each whole: the opener's, and the reply's when there is one.
+    assert.match(thread[0].summary, /^You: /, thread[0].summary);
+    assert.ok(thread[0].summary.split("\n").length <= 2, thread[0].summary);
     // The summary knows its question, so it names the answer rather than guessing what was asked.
     assert.match(thread[0].summary, /CSV/i);
     assert.doesNotMatch(thread[0].summary, /not included|isn't included|missing|no question/i);
@@ -1209,7 +1231,11 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     const runsBefore = pi.records.filter((record) => record.type === "agent_start").length;
 
     pi.prompt("@Q1 Which of CSV or Parquet opens in a spreadsheet? Answer in one word.");
-    const thread = await pi.waitForThread("Q1", (message) => message.from === "agent");
+    // The agent may revise the question first; its reply is the first agent message that is not a note.
+    const thread = await pi.waitForThread(
+      "Q1",
+      (message) => message.from === "agent" && !/^(revised|answered for you|could not): /.test(message.text),
+    );
     pi.stop();
 
     assert.equal(pi.records.filter((record) => record.type === "agent_start").length, runsBefore);
@@ -1217,7 +1243,12 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       [thread[0].from, thread[0].text],
       ["user", "Which of CSV or Parquet opens in a spreadsheet? Answer in one word."],
     );
-    assert.match(thread.at(-1).text, /CSV/);
+    assert.match(
+      thread.findLast(
+        (message) => message.from === "agent" && !/^(revised|answered for you|could not): /.test(message.text),
+      ).text,
+      /CSV/,
+    );
   });
 
   test("@Q1 b and the notes after it answer with option B, and the session hears the label and the notes", async () => {

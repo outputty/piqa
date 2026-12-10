@@ -507,24 +507,24 @@ function Exchange({
   return (
     <div class={cx("exchange my-1.5", isOpen && "open")} data-exchange={index}>
       <div
-        class="exchange-head flex cursor-pointer items-baseline gap-1.5 text-sm text-muted select-none hover:text-fg"
+        class="exchange-head grid cursor-pointer grid-cols-[0.75rem_max-content_1fr] items-baseline gap-x-2 text-sm text-muted select-none hover:text-fg"
         onClick={() => toggle(ui.unfoldedRounds, key)}
       >
         <Caret open={isOpen} />
-        {exchange.at && <span class="tabular-nums">{clock(exchange.at)}</span>}
-        {exchange.at && <span>·</span>}
-        <span class="truncate">{exchange.summary ?? fallbackSummary(exchange)}</span>
+        <span class="whitespace-nowrap tabular-nums">{exchange.at ? clock(exchange.at) : ""}</span>
+        <span class="whitespace-pre-line">{exchange.summary ?? fallbackSummary(exchange)}</span>
       </div>
       {isOpen && <div class="pl-3">{entries}</div>}
     </div>
   );
 }
 
-/** Writes an ISO time as the hour and minute it was, in the user's own time zone. */
-const clock = (at: string) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+/** Writes an ISO time as the hour, minute and second it was, in the user's own time zone, on a 24-hour clock. */
+const clock = (at: string) =>
+  new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 
 /** Names a round whose summary is still being written by who opened it and what it was. */
-const fallbackSummary = (exchange: PageExchange) => exchange.entries[0].title + " · …";
+const fallbackSummary = (exchange: PageExchange) => exchange.entries.map((entry) => entry.title + ": …").join("\n");
 
 // Each entry says who spoke and what it was, and folds to its title line with a click on it.
 function Entry({ owner, entry, index }: { owner: string; entry: PageMessageEntry; index: string }) {

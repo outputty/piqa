@@ -28,6 +28,8 @@ import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui"
 const ENTRY_TYPE = "questions";
 /** The notes the extension writes into a thread as the agent's, which are not something the agent said. */
 const NOTE = /^(revised: |answered for you: |could not )/;
+/** Tells whether a round's summary is in the current shape, one line per speaker; an older one-sentence summary is written again. */
+const isTwoLineSummary = (summary: string | undefined) => !!summary && /^(You|Session|Agent): /.test(summary);
 /** The key of the summary page's steering among question codes, in the summaries being written. */
 const SUMMARY_KEY = "★summary";
 const WIDGET_KEY = "questions";
@@ -774,17 +776,17 @@ class QuestionSession {
     if (!ctx) return;
     for (const { question } of this.board.tree()) {
       const rounds = this.board.roundsOf(question.code).slice(0, -1);
-      for (const round of rounds.filter((round) => !round.messages[0].summary))
+      for (const round of rounds.filter((round) => !isTwoLineSummary(round.messages[0].summary)))
         this.summarize(question.code, round.number, round.messages, ctx);
     }
     for (const round of this.board
       .summaryRounds()
       .slice(0, -1)
-      .filter((round) => !round.messages[0].summary))
+      .filter((round) => !isTwoLineSummary(round.messages[0].summary)))
       this.summarize(SUMMARY_KEY, round.number, round.messages, ctx);
     for (const section of this.board.sectionSnapshot()) {
       const rounds = this.board.sectionRounds(section.name).slice(0, -1);
-      for (const round of rounds.filter((round) => !round.messages[0].summary))
+      for (const round of rounds.filter((round) => !isTwoLineSummary(round.messages[0].summary)))
         this.summarize(SECTION_KEY + section.name, round.number, round.messages, ctx);
     }
   }

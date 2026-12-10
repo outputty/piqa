@@ -2,8 +2,10 @@ import { spawn } from "node:child_process";
 import { QUESTION_AGENT_ENV } from "./agent.ts";
 import type { ThreadMessage } from "./board.ts";
 
-/** The longest summary a folded round shows, in words. */
+/** The words each line of a summary asks for; the window shows a summary whole, never cut. */
 export const SUMMARY_WORDS = 15;
+/** How a summary names each speaker, the names the window titles their messages with. */
+const SPEAKER = { user: "You", agent: "Agent", session: "Session" };
 const SUMMARY_TIMEOUT_MS = 60_000;
 
 /** How a summary is written: in which folder and on which model. */
@@ -31,7 +33,7 @@ export interface SummaryOptions {
 export function summarizeRound(messages: ThreadMessage[], subject: string, options: SummaryOptions): Promise<string> {
   const model = options.model ? ["--model", options.model] : [];
   const prompt = [
-    `Summarize this exchange in at most ${SUMMARY_WORDS} words, as one plain sentence naming what was asked, decided or changed and the reply. It is about ${subject}; take the subject as known and never say something is missing. Reply with the summary only.`,
+    `Summarize this exchange as two lines: first what the opener said, asked, decided or changed, starting "${SPEAKER.user}: ", or "${SPEAKER.session}: " when the session opened it; then the reply, starting "${SPEAKER.agent}: ". Each line is one plain sentence of at most ${SUMMARY_WORDS} words. Leave out the second line when there is no reply. It is about ${subject}; take the subject as known and never say something is missing. Reply with the lines only.`,
     ...messages.map((message) => `${message.from}: ${message.text}`),
   ].join("\n\n");
   return new Promise((resolve, reject) => {
@@ -48,17 +50,20 @@ export function summarizeRound(messages: ThreadMessage[], subject: string, optio
     child.on("error", (error) => reject(new Error(`summary failed to start: ${error.message}`)));
     child.on("close", (code) => {
       clearTimeout(timer);
-      const summary = clipWords(output.trim());
+      const summary = summaryLines(output);
       if (code !== 0 || !summary) return reject(new Error(`summary failed with code ${code}`));
       resolve(summary);
     });
   });
 }
 
-/** Keeps the last line a model printed, cut to the word limit, since a summary must fit one folded line. */
-function clipWords(output: string): string {
-  const words = (output.split("\n").at(-1) ?? "").trim().split(/\s+/).filter(Boolean);
-  return words.length > SUMMARY_WORDS ? words.slice(0, SUMMARY_WORDS).join(" ") + "…" : words.join(" ");
+/** Keeps the summary's lines whole, one per speaker, dropping only blank lines around them. */
+function summaryLines(output: string): string {
+  return output
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join("\n");
 }
 
 /**
