@@ -1,5 +1,11 @@
 # @outputty/piqa
 
+## 0.2.1
+
+### Patch Changes
+
+- An example written as plain code shows as a code block with its lines kept, rather than one paragraph; an example that fences its own code renders as written.
+
 ## 0.2.0
 
 ### Minor Changes

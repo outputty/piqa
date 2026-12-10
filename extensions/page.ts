@@ -264,7 +264,7 @@ function pageQuestion(board: QuestionBoard, question: Question, view: PageView):
     questionHtml: markdown.parseInline(question.question, { async: false }) as string,
     status: rowStatus(question, board.waitingOn(question.code)),
     descriptionHtml: question.description ? renderMarkdown(question.description) : undefined,
-    exampleHtml: question.example ? renderMarkdown(question.example) : undefined,
+    exampleHtml: question.example ? renderMarkdown(fencedExample(question.example)) : undefined,
     options: question.options.map((option, index) => ({
       letter: String.fromCharCode(65 + index),
       label: option.label,
@@ -315,6 +315,15 @@ function summaryPage(board: QuestionBoard): PageSummaryPage {
       entries: round.messages.map(historyEntry),
     })),
   };
+}
+
+/**
+ * Keeps an example's code as code: an example with no fence is wrapped in one, since markdown would join its lines
+ * into one paragraph; an example that fences its own code renders as written.
+ */
+function fencedExample(example: string): string {
+  if (/^\s*(```|~~~)/m.test(example)) return example;
+  return "```\n" + example.replace(/\n+$/, "") + "\n```";
 }
 
 /** Lists the questions above one, top question first. */

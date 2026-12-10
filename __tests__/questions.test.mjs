@@ -406,6 +406,26 @@ test("hiding answered questions hides a section whose questions are all answered
   assert.equal(hidden.hideAnswered, true);
 });
 
+test("an example written as plain code keeps its lines as a code block, and one with its own fence renders as written", () => {
+  const board = new QuestionBoard();
+  board.ask({
+    question: "Which layers does the read cover?",
+    example:
+      'const silver = engine.layer("silver")\n  .model("orders", Order);\nawait runner.run(gold); // today: throws  ←',
+  });
+  board.ask({ question: "And this?", example: "Before:\n\n```ts\nrun(a)\n```" });
+
+  const [plain, fenced] = ["Q1", "Q2"].map((code) => pageState(board, view({ active: code })).page.exampleHtml);
+  assert.equal(
+    plain,
+    '<pre><code class="hljs">const silver = engine.layer(&#34;silver&#34;)\n  .model(&#34;orders&#34;, Order);\nawait runner.run(gold); // today: throws  ←</code></pre>',
+  );
+  assert.match(
+    fenced,
+    /^<p>Before:<\/p>\n<pre><code class="hljs"><span class="hljs-title function_">run<\/span>\(a\)<\/code><\/pre>/,
+  );
+});
+
 test("markdown in a question renders its code blocks highlighted, and raw HTML, images and script links in it stay inert", () => {
   assert.equal(
     renderMarkdown("```ts\nconst row = 1;\n```"),

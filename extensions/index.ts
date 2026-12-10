@@ -128,7 +128,10 @@ class QuestionSession {
           }),
         ),
         example: Type.Optional(
-          Type.String({ description: "Its own end-to-end example, as the user would write it, with its output" }),
+          Type.String({
+            description:
+              "Its own end-to-end example, as the user would write it, with its output, as markdown: code in a fenced block, such as ```ts; an example with no fence shows as one code block",
+          }),
         ),
         options: Type.Optional(
           Type.Array(
