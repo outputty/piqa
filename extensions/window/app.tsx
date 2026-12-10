@@ -101,7 +101,8 @@ function App({ state }: { state: PageState }) {
         {ui.isSidebarOpen ? (
           <aside
             class="sidebar relative flex min-h-0 shrink-0 flex-col border-r border-line bg-panel text-sm"
-            style={{ width: ui.sidebarWidth + "px" }}
+            // The page keeps SMALLEST_PAGE when the window shrinks after a drag, as it does during one.
+            style={{ width: ui.sidebarWidth + "px", maxWidth: `calc(100vw - ${SMALLEST_PAGE}px)` }}
           >
             <Sidebar state={state} />
             <SidebarSplitter />
