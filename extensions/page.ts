@@ -9,6 +9,7 @@ import {
   type TicketSummary,
   type TreeRow,
 } from "./board.ts";
+import type { SessionReply } from "./reply.ts";
 
 /** What the window shows besides the board: the open question, the agents at work and the filter. */
 export interface PageView {
@@ -20,6 +21,8 @@ export interface PageView {
   isSummaryOpen?: boolean;
   /** What the asking session was doing, which a section's page shows folded under its preamble. */
   sessionContext?: string;
+  /** The reply that closed the session's latest turn, which the summary page opens with. */
+  latestReply?: SessionReply;
   thinking: ReadonlySet<string>;
   hideAnswered: boolean;
   /** The last refusal, such as an answer to a question that waits for others, shown until the next change. */
@@ -147,6 +150,8 @@ export interface PageTicket {
 
 /** The executive summary's page: the tickets the session will file, or has, and the user's steering. */
 export interface PageSummaryPage {
+  /** The reply that closed the session's latest turn, rendered to safe HTML, and when it was written. */
+  reply?: { html: string; at: string };
   tickets: PageTicket[];
   /** A summary written as one page, before the page listed tickets. */
   html?: string;
@@ -204,7 +209,7 @@ export function pageState(board: QuestionBoard, view: PageView): PageState {
     active: view.active,
     section: view.activeSection ? sectionPage(board, view.activeSection, view) : undefined,
     activeSection: view.activeSection,
-    summary: view.isSummaryOpen ? summaryPage(board) : undefined,
+    summary: view.isSummaryOpen ? summaryPage(board, view.latestReply) : undefined,
     isSummaryOpen: view.isSummaryOpen ?? false,
     error: view.error,
   };
@@ -335,9 +340,10 @@ function sectionPage(board: QuestionBoard, name: string, view: PageView): PageSe
 }
 
 /** Describes the executive summary's page, the summary rendered to safe HTML. */
-function summaryPage(board: QuestionBoard): PageSummaryPage {
+function summaryPage(board: QuestionBoard, reply: SessionReply | undefined): PageSummaryPage {
   const summary = board.getSummary();
   return {
+    reply: reply ? { html: renderMarkdown(reply.text), at: reply.at } : undefined,
     tickets: (summary.tickets ?? []).map(pageTicket),
     html: summary.text ? renderMarkdown(summary.text) : undefined,
     at: summary.at,

@@ -12,6 +12,7 @@ import { pageState, renderMarkdown } from "../extensions/page.ts";
 import { open } from "glimpseui";
 import { pageHtml } from "../extensions/window.ts";
 import { QuestionStore } from "../extensions/store.ts";
+import { latestReply } from "../extensions/reply.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const EXTENSION = join(ROOT, "extensions/index.ts");
@@ -839,7 +840,7 @@ test("the window page opens a section from the sidebar, shows its preamble with 
   assert.deepEqual(row, { action: "open", code: "Q1a" });
 });
 
-test("the window page opens the summary from the top of the sidebar, shows when it was written, and its Ask box steers the session", async (t) => {
+test("the window page opens the summary from the top of the sidebar, leads with the session's latest reply, shows when it was written, and its Ask box steers the session", async (t) => {
   const html = pageHtml();
   const board = new QuestionBoard();
   board.ask({ question: "Which format?", section: "Export" });
@@ -875,11 +876,22 @@ test("the window page opens the summary from the top of the sidebar, shows when 
 
   win.send(`render(${JSON.stringify(pageState(board, view()))})`);
   const opened = await run(`document.querySelector(".sidebar .summary-link").click()`);
-  win.send(`render(${JSON.stringify(pageState(board, view({ isSummaryOpen: true })))})`);
+  const latestReply = {
+    text: "Today's calls can do part of the job.\n\n```ts\nrun(a)\n```\n\nObjection: none",
+    at: "2026-12-10T16:00:00.000Z",
+  };
+  win.send(`render(${JSON.stringify(pageState(board, view({ isSummaryOpen: true, latestReply })))})`);
   const page = await run(`{
     await tick();
+    const reply = document.querySelector(".latest-reply");
     glimpse.send({
       title: document.querySelector("h1").textContent,
+      reply: {
+        label: reply.querySelector(".reply-at").textContent,
+        paragraphs: [...reply.querySelectorAll(".md p")].map((paragraph) => paragraph.textContent),
+        code: reply.querySelector(".md pre").textContent,
+        beforeTickets: !!(reply.compareDocumentPosition(document.querySelector(".ticket")) & Node.DOCUMENT_POSITION_FOLLOWING),
+      },
       updated: document.querySelector(".updated").textContent,
       ticket: [...document.querySelectorAll(".ticket")].map((ticket) => ({
         title: ticket.querySelector("h2 span").textContent,
@@ -898,6 +910,12 @@ test("the window page opens the summary from the top of the sidebar, shows when 
   assert.deepEqual(opened, { action: "openSummary" });
   assert.deepEqual(page, {
     title: "Summary",
+    reply: {
+      label: `The session's latest reply · ${new Date(latestReply.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}`,
+      paragraphs: ["Today's calls can do part of the job.", "Objection: none"],
+      code: "run(a)",
+      beforeTickets: true,
+    },
     updated: `Updated ${new Date(board.getSummary().at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })} after Export`,
     ticket: [
       {
@@ -1267,6 +1285,21 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     assert.equal(idle, "");
     assert.match(readFileSync(loads, "utf8"), /glimpseui/);
     assert.match(readFileSync(loads, "utf8"), /highlight\.js/);
+  });
+
+  test("the summary page's latest reply is the text that closed the session's last turn", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Reply with exactly these two lines and nothing else:\nToday's calls do part of the job.\nObjection: none",
+    );
+    await pi.next(settled);
+    pi.raw({ id: "entries", type: "get_entries" });
+    const { data } = await pi.next((record) => record.id === "entries");
+    pi.stop();
+
+    const reply = latestReply(data.entries);
+    assert.equal(reply.text, "Today's calls do part of the job.\nObjection: none");
+    assert.ok(Date.parse(reply.at) > Date.now() - 240_000);
   });
 
   test("ask returns at once, and @Q1 = … wakes the idle session with the answer", async () => {
