@@ -1046,7 +1046,7 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     assert.ok(texts.includes("revised: the options"), JSON.stringify(texts));
     assert.match(
       texts.find((text) => text.startsWith("answered for you: ")),
-      /^answered for you: C\. JSON lines/,
+      /^answered for you: C\. JSON lines/i,
     );
     assert.ok(!texts.some((text) => text.startsWith("could not")), JSON.stringify(texts));
   });

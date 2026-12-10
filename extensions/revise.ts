@@ -68,7 +68,12 @@ export default function registerRevise(pi: ExtensionAPI): void {
         Type.Array(Type.String(), { description: 'The letters of the options the user chose, such as ["B"]' }),
       ),
       own: Type.Optional(Type.String({ description: "The user's answer in their own words, when no option fits" })),
-      notes: Type.Optional(Type.String({ description: "What the user added to their choice" })),
+      notes: Type.Optional(
+        Type.String({
+          description:
+            "Only what the user added to their choice, in their words, such as 'compress it with zstd'; leave it out when they added nothing",
+        }),
+      ),
     }),
     execute: async () => ({
       content: [{ type: "text" as const, text: "The answer is recorded in the user's window and sent on." }],
