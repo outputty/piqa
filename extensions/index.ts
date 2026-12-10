@@ -94,6 +94,7 @@ class QuestionSession {
     this.registerReopen();
     this.registerSteering();
     this.registerDrop();
+    this.registerAnswerAndClose();
     this.pi.on("input", async (event, ctx) => this.route(event.text, ctx));
     this.pi.registerCommand("questions", {
       description:
@@ -309,6 +310,67 @@ class QuestionSession {
               `${params.code} is dropped; ${this.board.heldUntil(params.code).join(", ") || "nothing else"} still open in its tree.`,
             ];
         return { content: [{ type: "text" as const, text: released.join("\n") }], details: {} };
+      },
+    });
+  }
+
+  /**
+   * Registers the tools the session answers a question with on the user's word, and closes the questions window with.
+   * An answer the session gives is not sent back to it as a message: the tool's result hands over the answers it
+   * released, or says what still holds them.
+   */
+  private registerAnswerAndClose(): void {
+    this.pi.registerTool({
+      name: "answer_question",
+      label: "Answer question",
+      description:
+        "Answers a question for the user, or replaces their answer, with the options they chose or their own words, when they tell you their answer in the conversation. The window shows it as answered by you on their word.",
+      promptGuidelines: [
+        "Use answer_question only when the user tells you their answer in the conversation, such as 'Q1a: skip it' or 'answer Q2 with B'; never on a guess, and never for an answer that reached you as a message, which the window already has.",
+      ],
+      parameters: Type.Object({
+        code: Type.String({ description: "The question's code, such as Q1a" }),
+        options: Type.Optional(Type.Array(Type.String(), { description: 'The letters the user chose, such as ["B"]' })),
+        own: Type.Optional(Type.String({ description: "The user's answer in their own words, when no option fits" })),
+        notes: Type.Optional(Type.String({ description: "Only what the user added to their choice, in their words" })),
+      }),
+      execute: async (_id, params: AgentAnswer & { code: string }) => {
+        this.board.requireAnswerable(params.code);
+        const picks = (params.options ?? []).map((letter) => letter.trim().toUpperCase().charCodeAt(0) - 65);
+        const answer = params.own?.trim() || this.board.choiceAnswer(params.code, picks);
+        const question = this.board.get(params.code);
+        // The answer the question already has needs no second record, and wakes nothing.
+        if (question.status === "final" && question.answer === this.board.resolveAnswer(params.code, answer))
+          return {
+            content: [{ type: "text" as const, text: `${params.code} already has that answer: ${question.answer}.` }],
+            details: {},
+          };
+        if (question.status === "final") {
+          const dependents = this.board.dependentsOf(params.code);
+          this.board.replace(params.code, answer, params.notes, "session");
+          this.reopenDependents(params.code, dependents, "changed");
+        } else this.board.finalize(params.code, answer, params.notes, "session");
+        const ready = this.board.readyToSend(params.code);
+        this.board.markSent(ready.map((released) => released.code));
+        this.save();
+        const lines = ready.length
+          ? this.releaseLines(ready, question.section ?? DEFAULT_SECTION)
+          : [
+              `${params.code} is answered: ${question.answer}. Its tree still waits for ${this.board.heldUntil(params.code).join(", ")}.`,
+            ];
+        return { content: [{ type: "text" as const, text: lines.join("\n") }], details: {} };
+      },
+    });
+    this.pi.registerTool({
+      name: "close_questions",
+      label: "Close questions window",
+      description:
+        "Closes the user's questions window. The questions stay; the status line or an @Q1 line opens it again.",
+      parameters: Type.Object({}),
+      execute: async () => {
+        this.window.close();
+        this.refresh();
+        return { content: [{ type: "text" as const, text: "The questions window is closed." }], details: {} };
       },
     });
   }

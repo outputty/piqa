@@ -94,8 +94,8 @@ export interface Revision {
   exclusive?: string[][];
 }
 
-/** Who gave an answer: the user, or the question's agent on the user's word. */
-export type AnswerBy = "user" | "agent";
+/** Who gave an answer: the user, or the question's agent or the asking session on the user's word. */
+export type AnswerBy = "user" | "agent" | "session";
 
 /** The questions one question waits for: their codes, or `all` for every other question on the board. */
 export type WaitsFor = string[] | "all";
@@ -687,6 +687,7 @@ function letterOf(options: QuestionOption[], label: string): string {
 function answerMessage(answer: string, notes: string | undefined, by: AnswerBy): ThreadMessage {
   const text = answer + (notes ? ` - ${notes}` : "");
   if (by === "agent") return { from: "agent", text: `answered for you: ${text}` };
+  if (by === "session") return { from: "session", text: `relayed: ${text}` };
   return { from: "user", text: `answer: ${text}` };
 }
 

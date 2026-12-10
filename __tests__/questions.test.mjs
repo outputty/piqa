@@ -1153,6 +1153,34 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     assert.match(textOf(dropped.result), /Final answer to Q1b \(New: which codec\?\): zstd/);
   });
 
+  test("the session answers a question on the user's word, gets the released tree in the tool's result, and closes the window", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool twice, not blocking: question 'Which format?' with options CSV and Parquet; then question 'Which codec?' with parent Q1. Then say only DONE.",
+    );
+    await pi.next(settled);
+    pi.prompt("@Q1 b");
+    await pi.waitForThread("Q1", (message) => message.text === "answer: B. Parquet");
+    pi.prompt(
+      "My answer to Q1a is zstd. Record it with answer_question, then close the questions window with close_questions, then say only DONE.",
+    );
+    const answered = await pi.next(toolEnd("answer_question"));
+    const closed = await pi.next(toolEnd("close_questions"));
+    await pi.next(settled);
+    const thread = await pi.waitForThread("Q1a", (message) => message.text.startsWith("relayed: "));
+    pi.stop();
+
+    assert.match(textOf(answered.result), /Final answer to Q1 \(Which format\?\): B\. Parquet/);
+    assert.match(textOf(answered.result), /Final answer to Q1a \(Which codec\?\): .*zstd/i);
+    assert.equal(textOf(closed.result), "The questions window is closed.");
+    assert.match(thread.at(-1).text, /^relayed: .*zstd/i);
+    // The session answered itself, so no message about it wakes the session.
+    assert.equal(
+      pi.records.filter((record) => record.type === "message_end" && record.message.role === "custom").length,
+      0,
+    );
+  });
+
   test("a line that starts with @Q1 goes to the question's agent, never to the session", async () => {
     const pi = startPi();
     pi.prompt(

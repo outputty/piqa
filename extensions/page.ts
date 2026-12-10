@@ -342,6 +342,7 @@ const ENTRY_KINDS = [
   { prefix: "withdrew: ", title: "You undid" },
   { prefix: "reopened: ", title: "Session reopened" },
   { prefix: "dropped: ", title: "Session dropped" },
+  { prefix: "relayed: ", title: "Session answered for you" },
   { prefix: "revised: ", title: "Agent revised" },
   { prefix: "answered for you: ", title: "Agent answered for you" },
 ];

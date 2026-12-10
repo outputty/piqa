@@ -54,6 +54,8 @@ The window works like Notion, where every question, every section and the summar
 
 - **`ask`**: asks one question and returns its code immediately (`blocking: true` waits for the final answer). Supports `description`, `example`, `options`, `section`, `preamble`, `parent`, `multiple`, `exclusive`, and `waitsFor`.
 - **`reopen_question`**: sends a final answer back to the user with `why`, reopening the question and any answered questions that depended on it.
+- **`answer_question`**: answers a question, or replaces its answer, when you tell the session your answer in the conversation, shown as `Session answered for you`; its result hands over the answers it released.
+- **`close_questions`**: closes the questions window; the status line or an `@Q1` line opens it again.
 - **`drop_question`**: drops an open question the session no longer needs, such as one a newer question replaced, with `why`. A dropped question shows as `– dropped` and holds back no answer in its tree; the tool's result hands over the answers it released.
 - **`write_summary`**, **`revise_question`**, **`revise_section`**: rewrite the executive summary, an open question, or a section's preamble, as the user's steering asks.
 - **`/questions [resume|context] [session id]`**: every change is persisted to `~/.pi/agent/questions/<project>/<session id>.json`. In another session of the same project, `/questions` lets you `resume` an earlier set's questions or add them as `context` (pass an id to skip the picker).
