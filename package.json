@@ -10,6 +10,7 @@
     "type": "git",
     "url": "git+https://github.com/outputty/piqa.git"
   },
+  "packageManager": "pnpm@11.12.0",
   "homepage": "https://github.com/outputty/piqa#readme",
   "files": [
     "extensions",
@@ -24,7 +25,8 @@
     "build": "esbuild extensions/window/app.tsx --bundle --minify --format=iife --jsx=automatic --jsx-import-source=preact --outfile=extensions/window/app.built.js && tailwindcss -i extensions/window/app.css -o extensions/window/app.built.css --minify",
     "pretest": "pnpm build",
     "prepack": "pnpm build",
-    "test": "node --test '__tests__/*.test.mjs'"
+    "test": "node --test '__tests__/*.test.mjs'",
+    "release": "changeset publish"
   },
   "dependencies": {
     "glimpseui": "^0.8.1",
@@ -37,6 +39,7 @@
     "typebox": "*"
   },
   "devDependencies": {
+    "@changesets/cli": "^3.1.0",
     "@earendil-works/pi-tui": "1.8.0",
     "@tailwindcss/cli": "^4.3.5",
     "esbuild": "^0.28.2",
