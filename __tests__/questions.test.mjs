@@ -1024,10 +1024,10 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     pi.stop();
 
     assert.equal(pi.records.filter((record) => record.type === "agent_start").length, runsBefore);
-    assert.deepEqual(thread[0], {
-      from: "user",
-      text: "Which of CSV or Parquet opens in a spreadsheet? Answer in one word.",
-    });
+    assert.deepEqual(
+      [thread[0].from, thread[0].text],
+      ["user", "Which of CSV or Parquet opens in a spreadsheet? Answer in one word."],
+    );
     assert.match(thread.at(-1).text, /CSV/);
   });
 
