@@ -1460,7 +1460,10 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     );
     assert.doesNotMatch(tree, /Every question in section/);
     assert.match(section, /Final answer to Q2 \(Where do files land\?\): S3/);
-    assert.match(section, /Every question in section Export is answered\. Start that section's work now/);
+    assert.match(
+      section,
+      /Every question in section Export is answered\. Hand that section's work to its agent with section_work/,
+    );
   });
 
   test("the session writes the executive summary and rewrites a section's preamble, which land in the stored set", async () => {
@@ -1693,15 +1696,54 @@ describe("a question's example", { timeout: 120_000 }, () => {
     pi.prompt(
       "Read crm.ts and mine.ts. Then call the ask tool once, not blocking, with an example and two options: when model mine reads crm's contacts table, does the table's endpoint query get mine's layer and params, or crm's? Then say only DONE.",
     );
-    const { args } = await pi.next((record) => record.type === "tool_execution_start" && record.toolName === "ask");
     await pi.next(settled);
     pi.stop();
 
+    // ask refuses an example that imports a repo file, so the question the user sees is the call that went through.
+    const asked = pi.records.find(
+      (record) => record.type === "tool_execution_end" && record.toolName === "ask" && !record.isError,
+    );
+    const { args } = pi.records.find(
+      (record) => record.type === "tool_execution_start" && record.toolCallId === asked.toolCallId,
+    );
+    assert.ok(args.example, JSON.stringify(args));
     const code = args.example.match(/```\w*\n([\s\S]*?)```/)?.[1] ?? args.example;
     const folder = mkdtempSync(join(tmpdir(), "questions-example-"));
     writeFileSync(join(folder, "example.ts"), code);
     const run = spawnSync("node", ["example.ts"], { cwd: folder, encoding: "utf8" });
     assert.equal(run.status, 0, code + "\n" + run.stderr);
+  });
+});
+
+describe("a section's work", { timeout: 240_000 }, () => {
+  test("a section's last answer hands its checks to the section's agent, whose report reaches the session, which runs no commands of its own", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "questions-"));
+    writeFileSync(join(cwd, "reports.ts"), "export const rows = [{ id: 1, total: 9.5 }, { id: 2, total: 12 }];\n");
+    const pi = startPi({ cwd });
+    pi.prompt(
+      "We are adding a table export to a reports app; reports.ts holds its rows. Call the ask tool twice, not blocking: question 'Which export format?' with options CSV and Parquet, section Export; then question 'Which delimiter?' with options comma and semicolon, section Export. Then say only DONE.",
+    );
+    await pi.next(settled);
+    const beforeAnswers = pi.records.length;
+    pi.prompt("@Q1 a");
+    await pi.next(settled);
+    pi.prompt("@Q2 a");
+    const report = await pi.next(
+      (record) =>
+        record.type === "message_end" &&
+        record.message.role === "custom" &&
+        record.message.customType === "section-report",
+    );
+    await pi.next(settled);
+    pi.stop();
+
+    const tools = pi.records
+      .slice(beforeAnswers)
+      .filter((record) => record.type === "tool_execution_start")
+      .map((record) => record.toolName);
+    assert.ok(tools.includes("section_work"), tools.join(", "));
+    assert.ok(!tools.includes("bash") && !tools.includes("read"), tools.join(", "));
+    assert.match(report.message.content, /^Section Export's agent reports on the work you handed it:/);
   });
 });
 
