@@ -1,8 +1,8 @@
 # @outputty/piqa
 
-Non-blocking Q&A extension for [pi](https://pi.dev): gives every session `ask`, `reopen_question`, per-question discussion agents, and a native [Glimpse](https://github.com/hazat/glimpse) questions window opened from a status line above the editor.
+Non-blocking Q&A extension for [pi](https://pi.dev): gives every session `ask`, `reopen_question`, per-question and per-section agents, an executive summary to steer from, and a native [Glimpse](https://github.com/hazat/glimpse) questions window opened from a status line above the editor. A session keeps working while you answer, and starts on each section as soon as its questions are answered.
 
-![@outputty/piqa questions window](https://raw.githubusercontent.com/outputty/piqa/main/assets/window.png)
+![A question's page in the questions window: its diagram, its options, and the sidebar showing Q1 held until its follow-up Q1a is answered](https://raw.githubusercontent.com/outputty/piqa/main/assets/window.png)
 
 ## Installation
 
@@ -22,7 +22,7 @@ A session asks you with `ask` and keeps working. Above pi's editor, one status l
 
 > @Q1a                   opens Q1a's page in the window
 > @Q1a and dates?        goes to Q1a's agent, a pi --mode rpc child on the session's model
-> @Q1a A but only dates  answers with option A and your notes; the session gets both, checks them, goes on or reopens it
+> @Q1a A but only dates  answers with option A and your notes; once Q1 and its follow-ups are answered, the session gets them all, checks them, goes on or reopens one
 > @Q1a = JSON lines      answers in your own words
 ```
 
@@ -36,13 +36,19 @@ The window works like Notion, where every question, every section and the summar
 - **Sidebar:** a click on a question there, in a page's breadcrumbs, or among its follow-ups opens its page, and the open page's question is highlighted. `▾` folds a question's follow-ups. Beside an answered question, `held until Q1a` says its answer waits for its open follow-ups, `sent` that the session has it, and `sent back: …` why the session reopened it. A gray question waits for others and does not open; resting the pointer on it marks the questions it waits for with a light yellow background. **Hide answered**, at the sidebar's foot, hides the answered questions and every section whose questions are all answered, keeping the open page's question until you leave it; an answered question with an open follow-up stays, gray, to keep the follow-up's place.
 - **A question's page** reads top to bottom as a document: breadcrumbs back to its top question, the question as its title, its description as the lead under the title and its example, with no heading of their own, then **Options**, **Answer** once answered, **Discussion**, and **Follow-ups**. `ask` and `revise_question` keep the question to one short sentence and put its context in `description`. Each option is a subsection of its own, its details unwrapped in full under its heading.
 - **Picking:** a click on an option answers a question that takes one, with what you typed in the Ask box as notes, and a click on another option replaces the answer; the session hears once what changed. A question asked with `multiple: true` takes several picks, and Enter in the Ask box answers with them, recorded as `A. CSV; C. JSON`; options in an `exclusive` group, such as `[["A", "B"]]`, cannot be picked together, and an option another pick excludes shows dimmed with `excluded by A`.
-- **Ask** is the one box for a question, with no buttons: Enter sends and Shift+Enter adds a line. Without a pick it asks the question's agent, and a line starting with `=` answers in your own words. Drag the line above it to resize it, and double-click that line to shrink it to one line. Each question keeps its own draft while you move between pages and agent replies arrive.
+- **Ask** is the one box on every page, with no buttons: Enter sends and Shift+Enter adds a line. On a question's page it asks the question's agent, and a line starting with `=` answers in your own words; on a section's page it talks to the section's agent; on the summary page it steers the session. Drag the line above it to resize it, and double-click that line to shrink it to one line. Each page keeps its own draft while you move between pages and agent replies arrive.
 - **Answer** shows `✓ A. CSV · your notes` with **Undo answer**, which opens the question again with the answered questions that waited for it, and wakes the session with what you undid: it reopens the other answers that relied on it, asks new questions where needed, and corrects the work built on it.
 - **Discussion** shows the latest exchange in full, each message titled by who said it and what it was: `You`, `You answered`, `You undid`, `Agent`, `Agent revised`, `Agent answered for you`, or `Session reopened`. Every earlier exchange folds to one line, its time and a summary of at most 15 words that Haiku writes with `pi -p`; a click unfolds it.
 - **Per-question agents:** each question's discussion runs in its own `pi --mode rpc` child on the asking session's model. The agent may rewrite an open question while clarifying it with you via `revise_question` (title, description, example, options, `multiple`, and `exclusive`), updating the page immediately. When your message states your choice, such as "B is fine, pick it", it answers for you with `answer_question`; a choice that matches no option it offers to add as a new one first. On an answered question it may add or reorder options, but rewording the question or dropping the picked option waits for **Undo answer**.
 - **Answers reach the session** once a question and every follow-up under it are answered, in one message; the answer that empties a section also tells the session to start that section's work, with a spike where one settles a fact, while you answer the rest. A blocking `ask` returns its answer at once.
 - **Dependencies:** a question asked with `waitsFor: ["Q1", "Q2"]`, or `waitsFor: "all"` for every other question, waits until those and their follow-ups are answered; until then an `@Q3` line is refused with `Q3 waits for Q1, Q2: answer those first`, the line staying in the editor. Reopening a question reopens the answered questions that waited for it.
 - **Markdown:** markdown in a question, its details, and its discussion renders in the window with syntax-highlighted code blocks; raw HTML stays text and only `http(s)` links stay links. A `mermaid` code block draws as a diagram, in mermaid's sandbox mode: HTML in a label shows, inside a sandboxed frame no script can leave.
+
+![A question's discussion: two earlier exchanges folded to their time and summary, then your message, the agent's answer for you, and its reply](https://raw.githubusercontent.com/outputty/piqa/main/assets/discussion.png)
+
+![A section's page: the preamble the session wrote, the session's context folded under it, the section's questions and the discussion with its agent](https://raw.githubusercontent.com/outputty/piqa/main/assets/section.png)
+
+![The summary page: the decisions by section with a diagram, what the spike found, and what is still open, with the Ask box that steers the session](https://raw.githubusercontent.com/outputty/piqa/main/assets/summary.png)
 
 ### Tools & commands
 
@@ -53,7 +59,7 @@ The window works like Notion, where every question, every section and the summar
 
 ## Development
 
-The window page is a Preact app styled with Tailwind in `extensions/window/`. `pnpm build` bundles both with esbuild and the Tailwind CLI, and runs automatically before `pnpm test` (`pretest`) and before `npm pack` / `npm publish` (`prepack`).
+The window page is a Preact app styled with Tailwind in `extensions/window/`, with mermaid bundled in. `pnpm build` bundles both with esbuild and the Tailwind CLI, and runs automatically before `pnpm test` (`pretest`) and before `npm pack` / `npm publish` (`prepack`). The tests open the real window hidden and run real pi on Haiku through the Claude bridge that `pi install npm:@outputty/pi` installs, so they need the Glimpse binary and the bridge's login.
 
 ```bash
 pnpm install
@@ -61,3 +67,5 @@ pnpm test
 pnpm format:check
 npm pack --dry-run
 ```
+
+To release, add a changeset with `pnpm changeset` in your branch. Merging it to `main` opens a **Version Packages** PR, and merging that publishes `@outputty/piqa` to npm through trusted publishing.
