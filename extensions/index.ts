@@ -10,6 +10,7 @@ import { QuestionAgent, QUESTION_AGENT_ENV, type AgentAnswer, type ChoiceOffer }
 import {
   DEFAULT_SECTION,
   QuestionBoard,
+  SECTION_KEY,
   SUMMARY_SHAPE,
   type AnswerBy,
   type AskInput,
@@ -20,11 +21,11 @@ import {
   type ThreadMessage,
   type TicketSummary,
 } from "./board.ts";
-import { pageState, SECTION_KEY, type PageMessage } from "./page.ts";
+import type { PageMessage, pageState } from "./page.ts";
 import { readAddressed, readOptionAnswer, statusLine, type WindowState } from "./panel.ts";
 import { describeRecord, QuestionStore, type QuestionRecord } from "./store.ts";
 import { summarizeRound, summaryModel } from "./summary.ts";
-import { QuestionWindow } from "./window.ts";
+import type { QuestionWindow } from "./window.ts";
 import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 
 const ENTRY_TYPE = "questions";
@@ -72,10 +73,9 @@ class QuestionSession {
   private hideAnswered = false;
   private error?: string;
   private panelTui?: { requestRender(): void };
-  private readonly window = new QuestionWindow({
-    onMessage: (message) => this.act(message),
-    onClosed: () => this.refresh(),
-  });
+  /** The window and its page renderer, imported at the session's first question, since a session that asks none never shows them. */
+  private view?: { window: QuestionWindow; QuestionWindow: typeof QuestionWindow; pageState: typeof pageState };
+  private viewLoading?: Promise<void>;
   private store?: QuestionStore;
   private ctx?: ExtensionContext;
 
@@ -92,7 +92,7 @@ class QuestionSession {
     this.pi.on("session_shutdown", async () => {
       this.stopAgents();
       // A window left open would outlive the session and answer into nothing.
-      this.window.close();
+      this.view?.window.close();
     });
     this.registerAsk();
     this.registerReopen();
@@ -387,7 +387,7 @@ class QuestionSession {
         "Closes the user's questions window. The questions stay; the status line or an @Q1 line opens it again.",
       parameters: Type.Object({}),
       execute: async () => {
-        this.window.close();
+        this.view?.window.close();
         this.refresh();
         return { content: [{ type: "text" as const, text: "The questions window is closed." }], details: {} };
       },
@@ -943,9 +943,11 @@ class QuestionSession {
    * pi's widget row.
    */
   private refresh(): void {
-    if (this.window.isOpen) this.window.update(this.page());
+    if (this.view?.window.isOpen) this.view.window.update(this.page(this.view.pageState));
     const isEmpty = this.board.tree().length === 0;
     if (isEmpty) return this.removeStatus();
+    // The status line names the window's state, which the window module knows; it loads once, then redraws.
+    if (!this.view) return void this.loadView();
     if (this.panelTui) return this.panelTui.requestRender();
     this.ctx?.ui.setWidget(WIDGET_KEY, (tui, theme) => {
       this.panelTui = tui;
@@ -964,10 +966,34 @@ class QuestionSession {
     this.panelTui = undefined;
   }
 
+  /**
+   * Imports the window and its page renderer once, then redraws. A failed import is reported and can be tried again,
+   * since the questions themselves still work without the window.
+   */
+  private loadView(): Promise<void> {
+    this.viewLoading ??= Promise.all([import("./window.ts"), import("./page.ts")])
+      .then(([windowModule, pageModule]) => {
+        this.view = {
+          QuestionWindow: windowModule.QuestionWindow,
+          pageState: pageModule.pageState,
+          window: new windowModule.QuestionWindow({
+            onMessage: (message) => this.act(message),
+            onClosed: () => this.refresh(),
+          }),
+        };
+        this.refresh();
+      })
+      .catch((error: Error) => {
+        this.viewLoading = undefined;
+        this.ctx?.ui.notify(`The questions window failed to load: ${error.message}`, "error");
+      });
+    return this.viewLoading;
+  }
+
   /** Describes the board and the view as the window draws them. */
-  private page() {
+  private page(draw: typeof pageState) {
     const ctx = this.ctx;
-    return pageState(this.board, {
+    return draw(this.board, {
       active: this.active,
       activeSection: this.activeSection,
       isSummaryOpen: this.isSummaryOpen,
@@ -980,16 +1006,25 @@ class QuestionSession {
 
   /** Says whether the window is open, closed, or cannot open without the native binary. */
   private windowState(): WindowState {
-    if (!QuestionWindow.isAvailable()) return { missing: QuestionWindow.buildHint() };
-    return this.window.isOpen ? "open" : "closed";
+    // Before the window module loads, no window can be open.
+    if (!this.view) return "closed";
+    if (!this.view.QuestionWindow.isAvailable()) return { missing: this.view.QuestionWindow.buildHint() };
+    return this.view.window.isOpen ? "open" : "closed";
   }
 
   /** Opens the window, or brings it up to date; without the native binary, says how to build it. */
   private openWindow(): void {
+    void this.loadView().then(() => this.showWindow());
+  }
+
+  /** Shows the loaded window with the board; without the native binary, says how to build it. */
+  private showWindow(): void {
+    // A failed import was already reported, and the next openWindow tries it again.
+    if (!this.view) return;
     // A missing binary has a fix the user can run, so the status line and a notice name it.
-    if (!QuestionWindow.isAvailable())
-      return void this.ctx?.ui.notify(`No questions window: ${QuestionWindow.buildHint()}`, "warning");
-    this.window.show(this.page());
+    if (!this.view.QuestionWindow.isAvailable())
+      return void this.ctx?.ui.notify(`No questions window: ${this.view.QuestionWindow.buildHint()}`, "warning");
+    this.view.window.show(this.page(this.view.pageState));
     this.refresh();
   }
 

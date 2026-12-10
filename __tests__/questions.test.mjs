@@ -35,13 +35,13 @@ function sandboxAgentDir() {
 }
 
 /** Starts pi in RPC mode with only the bridge and the questions extension, and records every protocol record. */
-function startPi({ cwd = mkdtempSync(join(tmpdir(), "questions-")), agentDir = sandboxAgentDir() } = {}) {
+function startPi({ cwd = mkdtempSync(join(tmpdir(), "questions-")), agentDir = sandboxAgentDir(), env = {} } = {}) {
   const child = spawn(
     "pi",
     ["--mode", "rpc", "--no-session", "--no-extensions", "-e", BRIDGE, "-e", EXTENSION, "--model", MODEL],
     {
       cwd,
-      env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, OUTPUTTY_QUESTIONS_WINDOW: "hidden" },
+      env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, OUTPUTTY_QUESTIONS_WINDOW: "hidden", ...env },
       stdio: ["pipe", "pipe", "ignore"],
     },
   );
@@ -1247,6 +1247,28 @@ test("a question that waits for others cannot be answered or opened until they a
 });
 
 describe("the questions extension in a real pi session", { timeout: 240_000 }, () => {
+  test("a session that asks nothing loads neither the window nor its page renderer, and its first question loads both", async () => {
+    const loads = join(mkdtempSync(join(tmpdir(), "questions-loads-")), "loads.txt");
+    writeFileSync(loads, "");
+    const pi = startPi({
+      env: { NODE_OPTIONS: `--import=${join(ROOT, "__tests__/load-log.mjs")}`, QUESTIONS_LOAD_LOG: loads },
+    });
+    pi.prompt("Say only: ready.");
+    await pi.next(settled);
+    const idle = readFileSync(loads, "utf8");
+
+    pi.prompt(
+      "Call the ask tool once: question 'Which export format?', options CSV and Parquet, not blocking. Then say only the code it returned.",
+    );
+    await pi.next(toolEnd("ask"));
+    await pi.next(settled);
+    pi.stop();
+
+    assert.equal(idle, "");
+    assert.match(readFileSync(loads, "utf8"), /glimpseui/);
+    assert.match(readFileSync(loads, "utf8"), /highlight\.js/);
+  });
+
   test("ask returns at once, and @Q1 = … wakes the idle session with the answer", async () => {
     const pi = startPi();
     pi.prompt(

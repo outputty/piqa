@@ -1,3 +1,6 @@
+/** Marks a section's key among question codes, in the agents at work: `§Export` is the Export section's agent. */
+export const SECTION_KEY = "§";
+
 /** Marks a summary written as one line of actions, so one in an older shape is written again. */
 export const SUMMARY_SHAPE = "actions";
 
