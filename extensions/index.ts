@@ -6,7 +6,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
-import { QuestionAgent, QUESTION_AGENT_ENV, type AgentAnswer, type ChoiceOffer } from "./agent.ts";
+import { agentModel, QuestionAgent, QUESTION_AGENT_ENV, type AgentAnswer, type ChoiceOffer } from "./agent.ts";
 import {
   DEFAULT_SECTION,
   QuestionBoard,
@@ -447,11 +447,17 @@ class QuestionSession {
     agent.send(existing ? text : this.brief(this.board.get(code), text, ctx));
   }
 
-  /** Starts the agent for one question, on the asking session's model. */
+  /** Picks the model the question and section agents run on, from the models this session can reach. */
+  private agentModelOf(ctx: ExtensionContext): string | undefined {
+    const available = ctx.modelRegistry.getAvailable().map((model) => `${model.provider}/${model.id}`);
+    return agentModel(available, ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
+  }
+
+  /** Starts the agent for one question, on a Sonnet as `agentModel` picks it. */
   private startAgent(code: string, ctx: ExtensionContext): QuestionAgent {
     const agent = new QuestionAgent({
       cwd: ctx.cwd,
-      model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+      model: this.agentModelOf(ctx),
       onReply: (text) => this.receive(code, text),
       onError: (message) => this.fail(code, message),
       onRevise: (revision) => this.revise(code, revision),
@@ -531,7 +537,7 @@ class QuestionSession {
     const say = (text: string) => this.board.addSectionMessage(name, { from: "agent", text });
     const agent = new QuestionAgent({
       cwd: ctx.cwd,
-      model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+      model: this.agentModelOf(ctx),
       scope: "section",
       onReply: (text) => {
         this.thinking.delete(key);
@@ -647,12 +653,11 @@ class QuestionSession {
           ...(discussion ? [`The question's agent last said: ${discussion.slice(0, CONTEXT_CHARS)}`] : []),
         ];
       }),
-      `Check each against what you know. If one conflicts with a fact, a principle or the code, call reopen_question with its code and why; otherwise start the work these answers unblock, with a spike where one settles a fact, while the user answers the rest. Then rewrite the summary with write_summary: each ticket as it now stands.`,
-      ...(isSectionDone
-        ? [
-            `Every question in section ${section} is answered. Start that section's work now, while the user answers the other sections. When that work, or its spike, is done, rewrite the summary with write_summary, after ${section}, with each ticket as it now stands.`,
-          ]
-        : []),
+      `Check each against what you know, without running anything. If one conflicts with a fact, a principle or the code, call reopen_question with its code and why.`,
+      // Each wake re-reads the session's whole history, so the work, its spikes and the summary run once per section.
+      isSectionDone
+        ? `Every question in section ${section} is answered. Start that section's work now, with a spike where one settles a fact, while the user answers the other sections. When that work, or its spike, is done, rewrite the summary with write_summary, after ${section}, with each ticket as it now stands.`
+        : `Otherwise reply in one line that you took them. Start no work, spike or summary yet: they run once, when section ${section}'s last answer arrives.`,
     ];
   }
 

@@ -36,10 +36,15 @@ function sandboxAgentDir() {
 }
 
 /** Starts pi in RPC mode with only the bridge and the questions extension, and records every protocol record. */
-function startPi({ cwd = mkdtempSync(join(tmpdir(), "questions-")), agentDir = sandboxAgentDir(), env = {} } = {}) {
+function startPi({
+  cwd = mkdtempSync(join(tmpdir(), "questions-")),
+  agentDir = sandboxAgentDir(),
+  env = {},
+  model = MODEL,
+} = {}) {
   const child = spawn(
     "pi",
-    ["--mode", "rpc", "--no-session", "--no-extensions", "-e", BRIDGE, "-e", EXTENSION, "--model", MODEL],
+    ["--mode", "rpc", "--no-session", "--no-extensions", "-e", BRIDGE, "-e", EXTENSION, "--model", model],
     {
       cwd,
       env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, OUTPUTTY_QUESTIONS_WINDOW: "hidden", ...env },
@@ -1421,7 +1426,7 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     assert.doesNotMatch(JSON.stringify(woke.message.content), /last said: (answered for you|revised)/);
   });
 
-  test("an answer waits for its follow-ups, the session hears the whole tree at once, and a section's last answer starts its work", async () => {
+  test("an answer waits for its follow-ups, the session hears the whole tree at once and starts no work on it, and a section's last answer starts its work", async () => {
     const pi = startPi();
     pi.prompt(
       "Call the ask tool three times, not blocking, one call after the other: first question 'Which format?' with section Export; then question 'Which compression?' with parent Q1; then question 'Where do files land?' with section Export. Then say only DONE.",
@@ -1435,13 +1440,19 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     pi.prompt("@Q1 = Parquet");
     await pi.waitForThread("Q1", (message) => message.text === "answer: Parquet");
     const afterFirst = woke().length;
+    const beforeTree = pi.records.length;
     pi.prompt("@Q1a = zstd");
     await pi.next(settled);
+    const toolsAfterTree = pi.records
+      .slice(beforeTree)
+      .filter((record) => record.type === "tool_execution_start")
+      .map((record) => record.toolName);
     pi.prompt("@Q2 = S3");
     await pi.next(settled);
     pi.stop();
 
     assert.equal(afterFirst, 0);
+    assert.deepEqual(toolsAfterTree, []);
     const [tree, section] = woke();
     assert.match(
       tree,
@@ -1731,6 +1742,28 @@ describe("stored question sets", { timeout: 240_000 }, () => {
 });
 
 describe("a question's agent", { timeout: 120_000 }, () => {
+  test("starts on a Sonnet when the asking session runs on Opus, so a discussion stays off the session's model", async () => {
+    const argv = join(mkdtempSync(join(tmpdir(), "questions-argv-")), "argv.txt");
+    writeFileSync(argv, "");
+    const pi = startPi({
+      model: "claude-bridge/claude-opus-5-5",
+      env: { NODE_OPTIONS: `--import=${join(ROOT, "__tests__/argv-log.mjs")}`, QUESTIONS_ARGV_LOG: argv },
+    });
+    pi.prompt(
+      "Call the ask tool once: question 'Which export format?', options CSV and Parquet, not blocking. Then say only DONE.",
+    );
+    await pi.next(settled);
+    pi.prompt("@Q1 Reply with the single word PONG and nothing else.");
+    await pi.waitForThread("Q1", (message) => message.from === "agent");
+    pi.stop();
+
+    const agents = readFileSync(argv, "utf8")
+      .split("\n")
+      .filter((line) => line.includes(join(ROOT, "extensions/revise.ts")));
+    assert.equal(agents.length, 1, readFileSync(argv, "utf8"));
+    assert.match(agents[0], /--model claude-bridge\/claude-sonnet-/);
+  });
+
   test("runs as its own pi process and hands back each settled reply", async () => {
     const replies = [];
     const errors = [];

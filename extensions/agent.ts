@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { Revision } from "./board.ts";
+import { newestOfFamily } from "./models.ts";
 import { AGENT_SCOPE_ENV } from "./revise.ts";
 
 /** The environment flag a question agent runs under, so it registers no questions panel of its own. */
@@ -8,10 +9,22 @@ export const QUESTION_AGENT_ENV = "OUTPUTTY_QUESTION_AGENT";
 /** The extension that gives a question's agent its `revise_question` and `answer_question` tools. */
 const REVISE_EXTENSION = fileURLToPath(new URL("./revise.ts", import.meta.url));
 
+/**
+ * Picks the model a question's or a section's agent runs on: a Sonnet of the session's provider, else any Sonnet, else
+ * the session's own. Each agent starts its own pi and writes its own prompt cache, so it stays off the session's Opus.
+ *
+ * Examples:
+ *   agentModel(["claude-bridge/claude-sonnet-5-5", "claude-bridge/claude-opus-5-5"], "claude-bridge/claude-opus-5-5");
+ *   // "claude-bridge/claude-sonnet-5-5"
+ */
+export function agentModel(available: string[], session: string | undefined): string | undefined {
+  return newestOfFamily(/sonnet/i, available, session);
+}
+
 /** How a question agent is started and where its replies go. */
 export interface QuestionAgentOptions {
   cwd: string;
-  /** `provider/id` of the model the asking session runs on; pi's default when absent. */
+  /** `provider/id` of the model the agent runs on, as `agentModel` picks it; pi's default when absent. */
   model?: string;
   onReply: (text: string) => void;
   onError: (message: string) => void;
