@@ -2,10 +2,17 @@ import hljs from "highlight.js/lib/common";
 import { Marked, type Tokens } from "marked";
 import { DEFAULT_SECTION, type Question, type QuestionBoard, type ThreadMessage, type TreeRow } from "./board.ts";
 
+/** Marks a section's key among question codes, in the agents at work: `§Export` is the Export section's agent. */
+export const SECTION_KEY = "§";
+
 /** What the window shows besides the board: the open question, the agents at work and the filter. */
 export interface PageView {
   /** The question whose page is open; none shows the sidebar alone. */
   active?: string;
+  /** The section whose page is open, in place of a question's. */
+  activeSection?: string;
+  /** What the asking session was doing, which a section's page shows folded under its preamble. */
+  sessionContext?: string;
   thinking: ReadonlySet<string>;
   hideAnswered: boolean;
   /** The last refusal, such as an answer to a question that waits for others, shown until the next change. */
@@ -100,6 +107,16 @@ export interface PageMessageEntry {
   html: string;
 }
 
+/** A section's page: the session's preamble, its context folded under it, the section's questions and its discussion. */
+export interface PageSectionPage {
+  name: string;
+  preambleHtml?: string;
+  contextHtml?: string;
+  rows: PageRow[];
+  thinking: boolean;
+  exchanges: PageExchange[];
+}
+
 /** Everything the window draws, as the JSON its `render` function takes. */
 export interface PageState {
   open: number;
@@ -109,6 +126,9 @@ export interface PageState {
   /** The open question's page. */
   page?: PageQuestion;
   active?: string;
+  /** The open section's page. */
+  section?: PageSectionPage;
+  activeSection?: string;
   error?: string;
 }
 
@@ -118,7 +138,9 @@ export type PageMessage =
   | { action: "hideAnswered"; hide: boolean }
   | { action: "answer"; code: string; options?: number[]; own?: string; notes?: string }
   | { action: "undo"; code: string }
-  | { action: "chat"; code: string; text: string };
+  | { action: "chat"; code: string; text: string }
+  | { action: "openSection"; name: string }
+  | { action: "chatSection"; name: string; text: string };
 
 /**
  * Describes the board as the window draws it: the Questions tab's sections, answered questions left out when the user
@@ -136,6 +158,8 @@ export function pageState(board: QuestionBoard, view: PageView): PageState {
     sections: sectionsOf(board, view),
     page: view.active ? pageQuestion(board, board.get(view.active), view) : undefined,
     active: view.active,
+    section: view.activeSection ? sectionPage(board, view.activeSection, view) : undefined,
+    activeSection: view.activeSection,
     error: view.error,
   };
 }
@@ -251,6 +275,23 @@ function pickedOptions(question: Question): number[] {
   // An answer in the user's own words is not a list of options, even when it starts like one.
   if (parts.some((part) => !part || question.options[part[1].charCodeAt(0) - 65]?.label !== part[2])) return [];
   return parts.map((part) => part![1].charCodeAt(0) - 65);
+}
+
+/** Describes a section's page, its preamble, context and discussion rendered to safe HTML. */
+function sectionPage(board: QuestionBoard, name: string, view: PageView): PageSectionPage {
+  const section = board.sectionOf(name);
+  return {
+    name,
+    preambleHtml: section.preamble ? renderMarkdown(section.preamble) : undefined,
+    contextHtml: view.sessionContext ? renderMarkdown(view.sessionContext) : undefined,
+    rows: board.questionsIn(name).map((row) => pageRow(board, row, view)),
+    thinking: view.thinking.has(SECTION_KEY + name),
+    exchanges: board.sectionRounds(name).map((round) => ({
+      at: round.messages[0].at,
+      summary: round.messages[0].summary,
+      entries: round.messages.map(historyEntry),
+    })),
+  };
 }
 
 /** Lists the questions above one, top question first. */

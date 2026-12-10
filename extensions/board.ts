@@ -49,9 +49,19 @@ export interface Question {
   thread: ThreadMessage[];
 }
 
+/** A section's own page: the preamble the session wrote for it and the user's discussion with its agent. */
+export interface Section {
+  name: string;
+  /** The context a reader needs for the section's questions, as markdown. */
+  preamble?: string;
+  thread: ThreadMessage[];
+}
+
 /** What the ask tool passes in; the board assigns the code. */
 export interface AskInput {
   question: string;
+  /** The context of the question's section, which replaces the section's preamble; a follow-up's is ignored. */
+  preamble?: string;
   description?: string;
   example?: string;
   options?: QuestionOption[];
@@ -108,10 +118,12 @@ export const MAX_DEPTH = 2;
  */
 export class QuestionBoard {
   private readonly questions = new Map<string, Question>();
+  private readonly sections = new Map<string, Section>();
 
-  /** Restores a board from the questions a session stored. */
-  constructor(snapshot: Question[] = []) {
+  /** Restores a board from the questions and sections a session stored; a set stored before sections had pages has none. */
+  constructor(snapshot: Question[] = [], sections: Section[] = []) {
     for (const question of snapshot) this.questions.set(question.code, question);
+    for (const section of sections) this.sections.set(section.name, section);
   }
 
   /**
@@ -149,7 +161,72 @@ export class QuestionBoard {
       thread: [],
     };
     this.questions.set(question.code, question);
+    // Only a top question names its section, so only its preamble describes it.
+    if (input.preamble && input.parent === undefined) this.sectionOf(question.section!).preamble = input.preamble;
     return question;
+  }
+
+  /**
+   * Returns a section's page: its preamble and discussion.
+   *
+   * Raises:
+   *   Error: when no question is in the section, since a section exists only through its questions.
+   */
+  sectionOf(name: string): Section {
+    // A name no question carries is a typo or a section of another session.
+    if (![...this.questions.values()].some((question) => question.section === name))
+      throw new Error(`no section ${name}; the board holds ${this.sectionNames().join(", ") || "none"}`);
+    if (!this.sections.has(name)) this.sections.set(name, { name, thread: [] });
+    return this.sections.get(name)!;
+  }
+
+  /** Lists the questions of a section, each follow-up under its parent, in the order they were asked. */
+  questionsIn(name: string): TreeRow[] {
+    return this.tree().filter((row) => row.question.section === name);
+  }
+
+  /** Adds a line to a section's discussion, stamped with the time it was said. */
+  addSectionMessage(name: string, message: ThreadMessage): void {
+    this.sectionOf(name).thread.push({ ...message, at: message.at ?? new Date().toISOString() });
+  }
+
+  /** Rewrites a section's preamble as its agent clarified it with the user, and notes it in the discussion. */
+  revisePreamble(name: string, preamble: string): void {
+    this.sectionOf(name).preamble = preamble;
+    this.addSectionMessage(name, { from: "agent", text: "revised: the preamble" });
+  }
+
+  /** Splits a section's discussion into rounds, as a question's is split. */
+  sectionRounds(name: string): Round[] {
+    return splitRounds(this.sectionOf(name).thread);
+  }
+
+  /** Records the short summary of one round of a section's discussion. */
+  summarizeSection(name: string, round: number, summary: string): void {
+    const opening = this.sectionRounds(name)[round - 1]?.messages[0];
+    // A round can vanish when the user resumes another set while its summary is written.
+    if (opening) opening.summary = summary;
+  }
+
+  /**
+   * Checks that a question is in a section, before the section's agent changes it.
+   *
+   * Raises:
+   *   Error: when the question is in another section, which the agent was not asked about.
+   */
+  requireInSection(name: string, code: string): void {
+    // A section's agent works on its own section; another section's questions are someone else's discussion.
+    if (this.get(code).section !== name) throw new Error(`${code} is not in section ${name}`);
+  }
+
+  /** Returns every section with a page, for the session to store. */
+  sectionSnapshot(): Section[] {
+    return structuredClone([...this.sections.values()]);
+  }
+
+  /** Lists the sections in the order their first question was asked. */
+  private sectionNames(): string[] {
+    return [...new Set([...this.questions.values()].map((question) => question.section ?? DEFAULT_SECTION))];
   }
 
   /**
@@ -185,12 +262,7 @@ export class QuestionBoard {
 
   /** Splits a question's thread into rounds: each message from the user or the session starts one. */
   roundsOf(code: string): Round[] {
-    return this.get(code).thread.reduce<Round[]>((rounds, message) => {
-      const startsRound = message.from !== "agent" || rounds.length === 0;
-      if (startsRound) return [...rounds, { number: rounds.length + 1, messages: [message] }];
-      rounds[rounds.length - 1].messages.push(message);
-      return rounds;
-    }, []);
+    return splitRounds(this.get(code).thread);
   }
 
   /** Adds a line to a question's thread, stamped with the time it was said. */
@@ -449,6 +521,16 @@ export class QuestionBoard {
     if (parent === undefined) return `Q${siblings + 1}`;
     return parent + String.fromCharCode(FIRST_CHILD_LETTER + siblings);
   }
+}
+
+/** Splits a thread into rounds: each message from the user or the session starts one. */
+function splitRounds(thread: ThreadMessage[]): Round[] {
+  return thread.reduce<Round[]>((rounds, message) => {
+    const startsRound = message.from !== "agent" || rounds.length === 0;
+    if (startsRound) return [...rounds, { number: rounds.length + 1, messages: [message] }];
+    rounds[rounds.length - 1].messages.push(message);
+    return rounds;
+  }, []);
 }
 
 /** Writes an answer into a question's thread, as the user's or as the agent's on the user's word. */

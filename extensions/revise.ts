@@ -1,12 +1,16 @@
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+/** Says which page an agent serves, `question` or `section`, so it gets only that page's tools. */
+export const AGENT_SCOPE_ENV = "OUTPUTTY_AGENT_SCOPE";
+
 /**
- * Gives a question's agent its `revise_question` and `answer_question` tools. The agent's pi loads this file alone
- * with `-e`; the session that started the agent reads each call from the agent's RPC events and rewrites or answers
- * the question the user is reading.
+ * Gives a page's agent its tools: a question's agent `revise_question` and `answer_question`, a section's agent
+ * `revise_question` for any of its questions and `revise_section`. The agent's pi loads this file alone with `-e`;
+ * the session that started the agent reads each call from the agent's RPC events and changes the page the user reads.
  */
 export default function registerRevise(pi: ExtensionAPI): void {
+  const isSection = process.env[AGENT_SCOPE_ENV] === "section";
   pi.registerTool({
     name: "revise_question",
     label: "Revise question",
@@ -17,6 +21,9 @@ export default function registerRevise(pi: ExtensionAPI): void {
       "Keep question to one short sentence, the page's title; put added context and explanation in description, the lead under the title.",
     ],
     parameters: Type.Object({
+      ...(isSection
+        ? { code: Type.String({ description: "The code of the section's question to rewrite, such as Q2" }) }
+        : {}),
       question: Type.Optional(Type.String({ description: "The question's new title: one short sentence, markdown" })),
       description: Type.Optional(
         Type.String({
@@ -46,6 +53,7 @@ export default function registerRevise(pi: ExtensionAPI): void {
       details: {},
     }),
   });
+  if (isSection) return registerReviseSection(pi);
   pi.registerTool({
     name: "answer_question",
     label: "Answer question",
@@ -64,6 +72,24 @@ export default function registerRevise(pi: ExtensionAPI): void {
     }),
     execute: async () => ({
       content: [{ type: "text" as const, text: "The answer is recorded in the user's window and sent on." }],
+      details: {},
+    }),
+  });
+}
+
+/** Gives a section's agent the tool that rewrites the section's preamble. */
+function registerReviseSection(pi: ExtensionAPI): void {
+  pi.registerTool({
+    name: "revise_section",
+    label: "Revise section",
+    description:
+      "Rewrites the preamble of the section you are discussing: the context a reader needs for its questions, as the user sees it at the top of the section's page.",
+    promptGuidelines: [
+      "Use revise_section when the user asks to expand, correct or shorten the section's context; keep it to the few plain lines a reader needs.",
+    ],
+    parameters: Type.Object({ preamble: Type.String({ description: "The section's new preamble, markdown" }) }),
+    execute: async () => ({
+      content: [{ type: "text" as const, text: "The section's page now shows the new preamble." }],
       details: {},
     }),
   });

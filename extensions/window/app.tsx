@@ -8,6 +8,7 @@ import type {
   PageMessageEntry,
   PageQuestion,
   PageRow,
+  PageSectionPage,
   PageState,
 } from "../page.ts";
 
@@ -87,6 +88,8 @@ function App({ state }: { state: PageState }) {
         <main class="flex min-h-0 flex-col">
           {state.page ? (
             <Page key={state.page.code} question={state.page} />
+          ) : state.section ? (
+            <SectionPage key={"§" + state.section.name} section={state.section} />
           ) : (
             <div class="scroll flex-1 overflow-auto">
               <p class="measure pt-10 text-muted">Open a question from the sidebar.</p>
@@ -155,7 +158,14 @@ function Sidebar({ state }: { state: PageState }) {
         )}
         {state.sections.map((section) => (
           <>
-            <div class="section mx-1.5 mt-3.5 mb-1 text-xs font-semibold tracking-wider text-muted uppercase first:mt-0.5">
+            <div
+              class={cx(
+                "section mx-0 mt-3.5 mb-1 cursor-pointer rounded-md px-1.5 text-xs font-semibold tracking-wider text-muted uppercase first:mt-0.5 hover:bg-line hover:text-fg",
+                state.activeSection === section.name && "selected bg-line text-fg",
+              )}
+              data-section={section.name}
+              onClick={() => send({ action: "openSection", name: section.name })}
+            >
               {section.name}
             </div>
             {visible(section.rows).map((item) => (
@@ -276,7 +286,7 @@ function Page({ question }: { question: PageQuestion }) {
             {question.exchanges.map((exchange, index) => (
               <Exchange
                 key={index}
-                question={question}
+                owner={question.code}
                 exchange={exchange}
                 index={index}
                 isLatest={index === question.exchanges.length - 1}
@@ -293,7 +303,80 @@ function Page({ question }: { question: PageQuestion }) {
           )}
         </article>
       </div>
-      <Composer question={question} />
+      <QuestionComposer question={question} />
+    </>
+  );
+}
+
+// A section is a page too: the session's preamble, what the session was doing folded under it, the section's
+// questions as the sidebar lists them, and the discussion with the section's agent, with the Ask box below.
+function SectionPage({ section }: { section: PageSectionPage }) {
+  const key = "§" + section.name;
+  const draft = draftOf(key);
+  const submit = () => {
+    const text = draft.text.trim();
+    if (!text) return false;
+    send({ action: "chatSection", name: section.name, text });
+    return true;
+  };
+  return (
+    <>
+      <div class="scroll flex-1 overflow-auto">
+        <article class="measure pt-10 pb-12">
+          <nav class="breadcrumbs mb-2.5 text-[13px] text-muted">Section</nav>
+          <h1 class="question mt-1 mb-5 text-[40px] leading-tight font-bold">{section.name}</h1>
+          <div class="lead preamble mb-4 text-lg text-muted">
+            {section.preambleHtml ? (
+              <Markdown html={section.preambleHtml} />
+            ) : (
+              <p>No preamble yet: ask the section's agent below to write one.</p>
+            )}
+          </div>
+          {section.contextHtml && (
+            <div class="context my-2 text-sm">
+              <div
+                class="context-head flex cursor-pointer gap-1.5 text-muted select-none hover:text-fg"
+                onClick={() => toggle(ui.unfoldedRounds, key + ":context")}
+              >
+                <Caret open={ui.unfoldedRounds.has(key + ":context")} />
+                <span>Session context</span>
+              </div>
+              {ui.unfoldedRounds.has(key + ":context") && (
+                <div class="border-l-3 border-line pl-3">
+                  <Markdown html={section.contextHtml} />
+                </div>
+              )}
+            </div>
+          )}
+          <Part title="Questions">
+            {section.rows.map((row) => (
+              <Row key={row.code} item={row} />
+            ))}
+          </Part>
+          <Part title="Discussion">
+            {section.exchanges.length === 0 && (
+              <p class="text-muted">No discussion yet: ask the section's agent below.</p>
+            )}
+            {section.exchanges.map((exchange, index) => (
+              <Exchange
+                key={index}
+                owner={key}
+                exchange={exchange}
+                index={index}
+                isLatest={index === section.exchanges.length - 1}
+              />
+            ))}
+            {section.thinking && <p class="text-muted">agent is thinking…</p>}
+          </Part>
+        </article>
+      </div>
+      <Composer
+        draftKey={key}
+        placeholder={
+          "Ask the " + section.name + " section's agent: expand its context or change its questions · Enter sends"
+        }
+        submit={submit}
+      />
     </>
   );
 }
@@ -338,20 +421,20 @@ const Answered = ({ question }: { question: PageQuestion }) => (
 // Every round but the latest folds to one line, its time and summary, so the page shows the latest exchange first; a
 // click unfolds it to its entries.
 function Exchange({
-  question,
+  owner,
   exchange,
   index,
   isLatest,
 }: {
-  question: PageQuestion;
+  owner: string;
   exchange: PageExchange;
   index: number;
   isLatest: boolean;
 }) {
-  const key = question.code + ":" + index;
+  const key = owner + ":" + index;
   const isOpen = isLatest || ui.unfoldedRounds.has(key);
   const entries = exchange.entries.map((entry, at) => (
-    <Entry key={at} question={question} entry={entry} index={index + "." + at} />
+    <Entry key={at} owner={owner} entry={entry} index={index + "." + at} />
   ));
   if (isLatest) return <>{entries}</>;
   return (
@@ -377,8 +460,8 @@ const clock = (at: string) => new Date(at).toLocaleTimeString([], { hour: "2-dig
 const fallbackSummary = (exchange: PageExchange) => exchange.entries[0].title + " · …";
 
 // Each entry says who spoke and what it was, and folds to its title line with a click on it.
-function Entry({ question, entry, index }: { question: PageQuestion; entry: PageMessageEntry; index: string }) {
-  const key = question.code + ":" + index;
+function Entry({ owner, entry, index }: { owner: string; entry: PageMessageEntry; index: string }) {
+  const key = owner + ":" + index;
   const isOpen = !ui.collapsed.has(key);
   return (
     <div
@@ -487,7 +570,7 @@ function Options({ question }: { question: PageQuestion }) {
 
 // One box for everything said about a question: with options checked, Enter answers with them and the text as notes;
 // a line starting with = answers in the user's own words; anything else goes to the question's agent.
-function Composer({ question }: { question: PageQuestion }) {
+function QuestionComposer({ question }: { question: PageQuestion }) {
   const draft = draftOf(question.code);
   const submit = () => {
     const text = draft.text.trim();
@@ -495,21 +578,29 @@ function Composer({ question }: { question: PageQuestion }) {
       send({ action: "answer", code: question.code, options: [...draft.picks], notes: text || undefined });
     else if (text.startsWith("=")) send({ action: "answer", code: question.code, own: text.slice(1).trim() });
     else if (text) send({ action: "chat", code: question.code, text });
-    else return;
-    draft.text = "";
-    draft.picks.clear();
-    refresh();
-  };
-  const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key !== "Enter" || event.shiftKey) return;
-    event.preventDefault();
-    submit();
+    else return false;
+    return true;
   };
   const placeholder =
     "Ask " +
     question.code +
     "'s agent, or start with = to answer in your own words · Enter sends" +
     (question.multiple ? ", with the checked options as your answer" : "");
+  return <Composer draftKey={question.code} placeholder={placeholder} submit={submit} />;
+}
+
+// The Ask box every page ends with: Enter sends what the page's submit takes, Shift+Enter adds a line, and the draft
+// survives every update.
+function Composer({ draftKey, placeholder, submit }: { draftKey: string; placeholder: string; submit: () => boolean }) {
+  const draft = draftOf(draftKey);
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== "Enter" || event.shiftKey) return;
+    event.preventDefault();
+    if (!submit()) return;
+    draft.text = "";
+    draft.picks.clear();
+    refresh();
+  };
   return (
     <div class="bottom shrink-0 border-t border-line bg-page">
       <Splitter />

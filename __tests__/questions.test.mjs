@@ -265,6 +265,42 @@ test("an answer is held until every question in its tree is answered, then sent 
   assert.deepEqual(notes()[1], ["Q1a", "sent back: zstd is not in principles.md"]);
 });
 
+test("a section takes its preamble from its first question's ask, lists its questions on its own page, and its agent changes only its own questions", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which format?", section: "Export", preamble: "We add a Parquet export to the bronze layer." });
+  board.ask({ question: "Which compression?", parent: "Q1", preamble: "ignored: a follow-up names no section" });
+  board.ask({ question: "Who can export?", section: "Permissions" });
+  board.addSectionMessage("Export", { from: "user", text: "why bronze?" });
+  board.revisePreamble("Export", "We add a Parquet export to the bronze layer, where tenants are split.");
+
+  const state = pageState(board, view({ activeSection: "Export", sessionContext: "user: add an export" }));
+  assert.deepEqual(
+    [state.section.name, state.section.preambleHtml, state.section.contextHtml],
+    [
+      "Export",
+      "<p>We add a Parquet export to the bronze layer, where tenants are split.</p>\n",
+      "<p>user: add an export</p>\n",
+    ],
+  );
+  assert.deepEqual(
+    state.section.rows.map((row) => [row.code, row.depth]),
+    [
+      ["Q1", 0],
+      ["Q1a", 1],
+    ],
+  );
+  assert.deepEqual(
+    state.section.exchanges[0].entries.map((entry) => entry.title),
+    ["You", "Agent revised"],
+  );
+  assert.throws(() => board.requireInSection("Export", "Q2"), /Q2 is not in section Export/);
+  assert.throws(() => board.sectionOf("Imports"), /no section Imports; the board holds Export, Permissions/);
+  assert.deepEqual(
+    new QuestionBoard(board.snapshot(), board.sectionSnapshot()).sectionOf("Export").preamble,
+    "We add a Parquet export to the bronze layer, where tenants are split.",
+  );
+});
+
 test("several options can be picked when the question allows it, options in an exclusive group cannot be picked together, and the agent's revision rewrites an open question", () => {
   const board = new QuestionBoard();
   board.ask({ question: "Which format?", options: [{ label: "CSV" }, { label: "Parquet" }] });
@@ -545,6 +581,65 @@ test("the window page folds every earlier round to its time and summary, keeps a
   assert.deepEqual(replaced, { action: "answer", code: "Q1", options: [0] });
   // The image in the second diagram's label would answer Q1 if its onerror ran in the page.
   assert.ok(!messages.some((message) => message.action === 1), JSON.stringify(messages));
+});
+
+test("the window page opens a section from the sidebar, shows its preamble with the session's context folded under it, lists its questions, and its Ask box talks to the section's agent", async (t) => {
+  const html = pageHtml();
+  const board = new QuestionBoard();
+  board.ask({ question: "Which format?", section: "Export", preamble: "We add a **Parquet** export." });
+  board.ask({ question: "Which compression?", parent: "Q1" });
+  const win = open(html, { hidden: true, width: 800, height: 600 });
+  // A failed step must still close the window, or its process keeps the test run alive.
+  t.after(() => win.close());
+  await new Promise((resolve) => win.on("ready", resolve));
+  const nextMessage = () => new Promise((resolve) => win.once("message", resolve));
+  // Preact redraws on the next tick after a click, so a step awaits tick() before it reads the page.
+  const run = async (js) => {
+    const message = nextMessage();
+    win.send(
+      `(async () => { const tick = () => new Promise((resolve) => setTimeout(resolve, 20)); ${js} })().catch((error) => glimpse.send({ error: String(error) }))`,
+    );
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`no answer to: ${js.slice(0, 80)}`)), 5000),
+    );
+    return Promise.race([message, timeout]);
+  };
+
+  win.send(`render(${JSON.stringify(pageState(board, view()))})`);
+  const opened = await run(`document.querySelector('.sidebar [data-section="Export"]').click()`);
+  win.send(
+    `render(${JSON.stringify(pageState(board, view({ activeSection: "Export", sessionContext: "user: add an export" })))})`,
+  );
+  const page = await run(`{
+    await tick();
+    const before = document.querySelector(".context").textContent;
+    document.querySelector(".context-head").click();
+    await tick();
+    glimpse.send({
+      title: document.querySelector("h1").textContent,
+      preamble: document.querySelector(".preamble").innerHTML,
+      before,
+      after: document.querySelector(".context").textContent,
+      rows: [...document.querySelectorAll("main .row")].map((row) => row.dataset.code),
+      selected: document.querySelector(".sidebar .section.selected").textContent,
+    });
+  }`);
+  const chat = await run(
+    `const box = document.querySelector(".bottom textarea"); box.value = "why bronze?"; box.dispatchEvent(new Event("input")); box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }))`,
+  );
+  const row = await run(`document.querySelector('main .row[data-code="Q1a"]').click()`);
+
+  assert.deepEqual(opened, { action: "openSection", name: "Export" });
+  assert.deepEqual(page, {
+    title: "Export",
+    preamble: '<div class="md"><p>We add a <strong>Parquet</strong> export.</p>\n</div>',
+    before: "▸Session context",
+    after: "▾Session contextuser: add an export\n",
+    rows: ["Q1", "Q1a"],
+    selected: "Export",
+  });
+  assert.deepEqual(chat, { action: "chatSection", name: "Export", text: "why bronze?" });
+  assert.deepEqual(row, { action: "open", code: "Q1a" });
 });
 
 test("the window page lays a question out as a report, its lead and example with no heading, each option as a subsection and then the discussion, and keeps an excluded option from being picked", async (t) => {
@@ -970,6 +1065,39 @@ describe("a question's agent", { timeout: 120_000 }, () => {
 
     assert.deepEqual(errors, []);
     assert.deepEqual(revisions, [{ question: "Which export file format?" }]);
+  });
+
+  test("a section's agent rewrites its preamble and one of its questions by code", async () => {
+    const revisions = [];
+    const preambles = [];
+    const errors = [];
+    const done = new Promise((resolve) => {
+      const agent = new QuestionAgent({
+        cwd: mkdtempSync(join(tmpdir(), "question-agent-")),
+        model: MODEL,
+        scope: "section",
+        onReply: () => {
+          agent.stop();
+          resolve();
+        },
+        onError: (message) => {
+          errors.push(message);
+          resolve();
+        },
+        onRevise: (revision) => revisions.push(revision),
+        onReviseSection: (preamble) => preambles.push(preamble),
+        onAnswer: () => {},
+      });
+      agent.send(
+        'You are the agent of section Export, whose questions are Q1 "Which format?" and Q2 "Where do files land?". Call revise_section once with preamble set to exactly "We add a Parquet export." Then call revise_question once with code Q2 and question set to exactly "Which bucket do files land in?". Then reply DONE.',
+      );
+    });
+
+    await done;
+
+    assert.deepEqual(errors, []);
+    assert.deepEqual(preambles, ["We add a Parquet export."]);
+    assert.deepEqual(revisions, [{ code: "Q2", question: "Which bucket do files land in?" }]);
   });
 
   test("puts context the user asks for in the description, the lead under the title, and leaves the title alone", async () => {

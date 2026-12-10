@@ -14,9 +14,10 @@ import {
   type AskInput,
   type Question,
   type Revision,
+  type Section,
   type ThreadMessage,
 } from "./board.ts";
-import { pageState, type PageMessage } from "./page.ts";
+import { pageState, SECTION_KEY, type PageMessage } from "./page.ts";
 import { readAddressed, readOptionAnswer, statusLine, type WindowState } from "./panel.ts";
 import { describeRecord, QuestionStore, type QuestionRecord } from "./store.ts";
 import { summarizeRound, summaryModel } from "./summary.ts";
@@ -53,6 +54,8 @@ class QuestionSession {
   private readonly summarizing = new Set<string>();
   /** The question whose page is open in the window. */
   private active?: string;
+  /** The section whose page is open in the window, in place of a question's. */
+  private activeSection?: string;
   private hideAnswered = false;
   private error?: string;
   private panelTui?: { requestRender(): void };
@@ -100,6 +103,7 @@ class QuestionSession {
         "Keep question to one short sentence, the page's title, and put what it is about and why it is asked in description.",
         "Use ask for every question to the user, one call per question, with its own example and its options; give each option a context saying what exactly it does, with an example, and why it is suggested or not. Leave out an Other option: the user answers in their own words in the window's Ask box.",
         "Give each top question a short section, such as Export or Permissions, reusing an earlier question's section where it fits, so the window groups questions by topic; a follow-up stays in its parent's section.",
+        "Pass preamble with a section's first question, and again whenever its context changes, so the section's page opens with what the user needs to know.",
         "Make each section unblock one piece of work on its own: an answer reaches you once its question and every follow-up under it are answered, and a section's last answer tells you to start that section's work while the user answers the rest.",
         "Pass parent to ask for a follow-up to an earlier question, so the questions form a tree; a follow-up goes at most two levels below a top question (Q1, Q1a, Q1aa).",
         "Set blocking in ask only when the next step cannot start without the answer; otherwise keep working.",
@@ -131,6 +135,12 @@ class QuestionSession {
         ),
         section: Type.Optional(
           Type.String({ description: "The section the window lists the question under, such as Export" }),
+        ),
+        preamble: Type.Optional(
+          Type.String({
+            description:
+              "The section's preamble, markdown: the few plain lines a reader needs before its questions - what is being built, what is settled, why these questions. It replaces the section's earlier preamble",
+          }),
         ),
         parent: Type.Optional(Type.String({ description: "The code of the question this one follows, such as Q1" })),
         blocking: Type.Optional(Type.Boolean({ description: "Wait for the final answer before returning" })),
@@ -290,6 +300,90 @@ class QuestionSession {
     this.save();
   }
 
+  /** Sends the user's message to a section's agent, starting it with the section's brief the first time. */
+  private sendToSection(name: string, text: string): void {
+    const ctx = this.requireContext();
+    const key = SECTION_KEY + name;
+    this.board.addSectionMessage(name, { from: "user", text });
+    this.save();
+    const existing = this.agents.get(key);
+    const agent = existing ?? this.startSectionAgent(name, ctx);
+    this.thinking.add(key);
+    this.refresh();
+    agent.send(existing ? text : this.sectionBrief(name, text, ctx));
+  }
+
+  /** Starts the agent of one section, which rewrites its preamble and its questions. */
+  private startSectionAgent(name: string, ctx: ExtensionContext): QuestionAgent {
+    const key = SECTION_KEY + name;
+    const say = (text: string) => this.board.addSectionMessage(name, { from: "agent", text });
+    const agent = new QuestionAgent({
+      cwd: ctx.cwd,
+      model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+      scope: "section",
+      onReply: (text) => {
+        this.thinking.delete(key);
+        say(text);
+        this.save();
+      },
+      onError: (message) => {
+        this.thinking.delete(key);
+        this.agents.delete(key);
+        say(message);
+        this.save();
+      },
+      onRevise: (revision) => this.reviseInSection(name, revision),
+      onReviseSection: (preamble) => {
+        this.board.revisePreamble(name, preamble);
+        this.save();
+      },
+      onAnswer: () => {},
+    });
+    this.agents.set(key, agent);
+    return agent;
+  }
+
+  /** Rewrites one of a section's questions as the section's agent asked; a refused revision shows in its discussion. */
+  private reviseInSection(name: string, { code, ...revision }: Revision & { code?: string }): void {
+    try {
+      // The tool requires a code, so a missing one is the agent skipping it.
+      if (!code) throw new Error("revise_question needs the code of the question to rewrite");
+      this.board.requireInSection(name, code);
+      this.board.revise(code, revision);
+    } catch (error) {
+      this.board.addSectionMessage(name, {
+        from: "agent",
+        text: `could not revise the question: ${(error as Error).message}`,
+      });
+    }
+    this.save();
+  }
+
+  /** Writes the brief a section's agent starts from: the preamble, the section's questions and the session's work. */
+  private sectionBrief(name: string, text: string, ctx: ExtensionContext): string {
+    const section = this.board.sectionOf(name);
+    const questions = this.board.questionsIn(name).map(({ question }) => {
+      const options = question.options.map((option, index) => `${String.fromCharCode(65 + index)}. ${option.label}`);
+      const state = question.status === "final" ? `answered: ${question.answer}` : "open";
+      return `${question.code}${question.parent ? ` (follows ${question.parent})` : ""}: ${question.question} [${state}]${options.length ? " - options " + options.join(", ") : ""}`;
+    });
+    return [
+      `You are the agent for section ${name}, a group of questions a pi session asked the user while it keeps working. Help the user understand the section: answer what they ask, explain its context, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user asks to expand or correct the section's context, rewrite its preamble with revise_section. When they ask to change one of its questions, rewrite it with revise_question and its code; only open questions in this section can change.`,
+      ...(section.preamble ? [`The section's preamble: ${section.preamble}`] : []),
+      `Its questions:\n${questions.join("\n")}`,
+      `What the asking session was doing:\n${this.sessionContext(ctx)}`,
+      ...(section.thread.length > 1
+        ? [
+            `The discussion so far:\n${section.thread
+              .slice(0, -1)
+              .map((message) => `${message.from}: ${message.text}`)
+              .join("\n")}`,
+          ]
+        : []),
+      `The user says: ${text}`,
+    ].join("\n\n");
+  }
+
   /**
    * Records the final answer and hands it to the session. The user's answer ends the question's agent; an answer the
    * agent gave keeps it running, so it finishes telling the user what it did.
@@ -368,6 +462,7 @@ class QuestionSession {
     // A blocked question neither opens, answers nor talks until the questions it waits for are answered.
     this.board.requireAnswerable(code);
     this.active = code;
+    this.activeSection = undefined;
     if (!rest) return this.openWindow();
     if (OWN_ANSWER.test(rest)) return this.answer(code, this.ownAnswer(rest));
     // An option's letter first, such as `@Q1 B keep the old CSV too`, answers with that option and the notes after it.
@@ -450,20 +545,26 @@ class QuestionSession {
       | {
           data?: {
             questions?: Question[];
+            sections?: Section[];
             hideAnswered?: boolean;
           };
         }
       | undefined;
-    this.board = new QuestionBoard(stored?.data?.questions ?? []);
+    this.board = new QuestionBoard(stored?.data?.questions ?? [], stored?.data?.sections ?? []);
     this.hideAnswered = stored?.data?.hideAnswered ?? false;
     this.active = undefined;
+    this.activeSection = undefined;
     this.panelTui = undefined;
     this.refresh();
   }
 
   /** Stores the board in the session, redraws the status line and the window, and summarizes finished rounds. */
   private save(): void {
-    this.pi.appendEntry(ENTRY_TYPE, { questions: this.board.snapshot(), ...this.viewState() });
+    this.pi.appendEntry(ENTRY_TYPE, {
+      questions: this.board.snapshot(),
+      sections: this.board.sectionSnapshot(),
+      ...this.viewState(),
+    });
     this.store?.save(this.record());
     this.refresh();
     this.summarizeRounds();
@@ -482,6 +583,11 @@ class QuestionSession {
       for (const round of rounds.filter((round) => !round.messages[0].summary))
         this.summarize(question.code, round.number, round.messages, ctx);
     }
+    for (const section of this.board.sectionSnapshot()) {
+      const rounds = this.board.sectionRounds(section.name).slice(0, -1);
+      for (const round of rounds.filter((round) => !round.messages[0].summary))
+        this.summarize(SECTION_KEY + section.name, round.number, round.messages, ctx);
+    }
   }
 
   /** Writes one round's summary in the background, and stores it once it arrives. */
@@ -495,7 +601,8 @@ class QuestionSession {
     summarizeRound(messages, { cwd: ctx.cwd, model: summaryModel(available, session) })
       .then((summary) => {
         this.summarizing.delete(key);
-        this.board.summarize(code, round, summary);
+        if (code.startsWith(SECTION_KEY)) this.board.summarizeSection(code.slice(SECTION_KEY.length), round, summary);
+        else this.board.summarize(code, round, summary);
         this.save();
       })
       // A failed summary leaves the round's title on its folded line, which still says what it was; its key stays
@@ -513,6 +620,7 @@ class QuestionSession {
       cwd: sessionManager.getCwd(),
       updatedAt: new Date().toISOString(),
       questions: this.board.snapshot(),
+      sections: this.board.sectionSnapshot(),
       ...this.viewState(),
     };
   }
@@ -565,7 +673,7 @@ class QuestionSession {
     // Two sets would collide on their codes, so a session with its own questions takes another set as context only.
     if (this.board.tree().length > 0)
       throw new Error("This session has questions of its own; use /questions context to read another set");
-    this.board = new QuestionBoard(record.questions);
+    this.board = new QuestionBoard(record.questions, record.sections ?? []);
     this.hideAnswered = record.hideAnswered ?? false;
     this.save();
     ctx.ui.notify(`Resumed ${record.questions.length} questions from ${record.sessionId}`, "info");
@@ -616,8 +724,11 @@ class QuestionSession {
 
   /** Describes the board and the view as the window draws them. */
   private page() {
+    const ctx = this.ctx;
     return pageState(this.board, {
       active: this.active,
+      activeSection: this.activeSection,
+      sessionContext: this.activeSection && ctx ? this.sessionContext(ctx) : undefined,
       thinking: this.thinking,
       hideAnswered: this.hideAnswered,
       error: this.error,
@@ -665,9 +776,19 @@ class QuestionSession {
     if (message.action === "hideAnswered") return this.setHideAnswered(message.hide);
     if (message.action === "undo") return this.undo(message.code);
     if (message.action === "chat") return this.address(message.code, message.text);
+    if (message.action === "openSection") return this.openSection(message.name);
+    if (message.action === "chatSection") return this.sendToSection(message.name, message.text);
     this.board.requireAnswerable(message.code);
     if (message.own !== undefined) return this.answer(message.code, this.ownAnswer("= " + message.own), message.notes);
     this.answer(message.code, this.board.choiceAnswer(message.code, message.options ?? []), message.notes);
+  }
+
+  /** Opens a section's page in the window. */
+  private openSection(name: string): void {
+    this.board.sectionOf(name);
+    this.activeSection = name;
+    this.active = undefined;
+    this.refresh();
   }
 
   /** Answers an open question, or replaces the answer of an answered one. */
