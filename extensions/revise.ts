@@ -20,6 +20,7 @@ export default function registerRevise(pi: ExtensionAPI): void {
     promptGuidelines: [
       "Use revise_question when the user's clarifying questions show that the question, its example or its options are unclear, incomplete or wrong; the user sees the revision at once.",
       "Keep question to one short sentence, the page's title; put added context and explanation in description, the lead under the title.",
+      "Write every example, the question's and each option's, as one file that runs as is in an empty folder: it imports no relative path such as ./crm.ts, pastes in each definition it uses from the repo's files, imports only installed packages, and shows its real output.",
     ],
     parameters: Type.Object({
       ...(isSection
@@ -31,13 +32,20 @@ export default function registerRevise(pi: ExtensionAPI): void {
           description: "The new lead under the title, markdown: context, explanation and why it is asked",
         }),
       ),
-      example: Type.Optional(Type.String({ description: "Its new end-to-end example, markdown" })),
+      example: Type.Optional(
+        Type.String({
+          description:
+            "Its new end-to-end example, one file that runs as is in an empty folder, with no relative import, markdown",
+        }),
+      ),
       options: Type.Optional(
         Type.Array(
           Type.Object({
             label: Type.String(),
             detail: Type.Optional(Type.String({ description: "A few words on what it changes and costs" })),
-            context: Type.Optional(Type.String({ description: "What exactly it does, as an example, and why" })),
+            context: Type.Optional(
+              Type.String({ description: "What exactly it does, as an example that runs as is, and why" }),
+            ),
           }),
           { description: "The whole new list of options, which replaces the old one" },
         ),

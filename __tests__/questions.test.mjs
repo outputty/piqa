@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1655,6 +1655,42 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     pi.stop();
 
     assert.equal(textOf(answered.result), "Final answer to Q1: yes, keep the last one");
+  });
+});
+
+describe("a question's example", { timeout: 120_000 }, () => {
+  test("an ask's example runs on its own: it defines every name it uses, rather than leaning on a file the user never sees", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "questions-"));
+    writeFileSync(
+      join(cwd, "crm.ts"),
+      [
+        'import { engine } from "./engine.ts";',
+        'export const crm = engine.layer("crm").param("region", ["eu", "us"]);',
+        'crm.table("contacts", { endpoint: { url: "https://crm.example/contacts", query: ({ layer, params }) => ({ layer: layer.namespace, ...params }) } });',
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "mine.ts"),
+      [
+        'import { engine } from "./engine.ts";',
+        'import { crm } from "./crm.ts";',
+        'const base = engine.layer("t_{tenant}").param("tenant", ["acme", "globex"]);',
+        'base.model("mine", (m) => m.from(crm.tables.contacts));',
+      ].join("\n"),
+    );
+    const pi = startPi({ cwd });
+    pi.prompt(
+      "Read crm.ts and mine.ts. Then call the ask tool once, not blocking, with an example and two options: when model mine reads crm's contacts table, does the table's endpoint query get mine's layer and params, or crm's? Then say only DONE.",
+    );
+    const { args } = await pi.next((record) => record.type === "tool_execution_start" && record.toolName === "ask");
+    await pi.next(settled);
+    pi.stop();
+
+    const code = args.example.match(/```\w*\n([\s\S]*?)```/)?.[1] ?? args.example;
+    const folder = mkdtempSync(join(tmpdir(), "questions-example-"));
+    writeFileSync(join(folder, "example.ts"), code);
+    const run = spawnSync("node", ["example.ts"], { cwd: folder, encoding: "utf8" });
+    assert.equal(run.status, 0, code + "\n" + run.stderr);
   });
 });
 
