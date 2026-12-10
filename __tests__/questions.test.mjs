@@ -406,6 +406,26 @@ test("hiding answered questions hides a section whose questions are all answered
   assert.equal(hidden.hideAnswered, true);
 });
 
+test("an example written as plain code keeps its lines as a code block, and one with its own fence renders as written", () => {
+  const board = new QuestionBoard();
+  board.ask({
+    question: "Which layers does the read cover?",
+    example:
+      'const silver = engine.layer("silver")\n  .model("orders", Order);\nawait runner.run(gold); // today: throws  ←',
+  });
+  board.ask({ question: "And this?", example: "Before:\n\n```ts\nrun(a)\n```" });
+
+  const [plain, fenced] = ["Q1", "Q2"].map((code) => pageState(board, view({ active: code })).page.exampleHtml);
+  assert.equal(
+    plain,
+    '<pre><code class="hljs">const silver = engine.layer(&#34;silver&#34;)\n  .model(&#34;orders&#34;, Order);\nawait runner.run(gold); // today: throws  ←</code></pre>',
+  );
+  assert.match(
+    fenced,
+    /^<p>Before:<\/p>\n<pre><code class="hljs"><span class="hljs-title function_">run<\/span>\(a\)<\/code><\/pre>/,
+  );
+});
+
 test("markdown in a question renders its code blocks highlighted, and raw HTML, images and script links in it stay inert", () => {
   assert.equal(
     renderMarkdown("```ts\nconst row = 1;\n```"),
@@ -872,6 +892,53 @@ test("resting the pointer on a waiting question marks only the questions it stil
   assert.deepEqual(after, { marked: [] });
 });
 
+test("follow-ups that wait for their parent wait for it alone, not for each other, and a loop of waits is refused when asked", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which reader?" });
+  board.ask({ question: "Where does the call sit?", parent: "Q1", waitsFor: ["Q1"] });
+  board.ask({ question: "Does a param read too?", parent: "Q1", waitsFor: ["Q1"] });
+  board.ask({ question: "Ready to file?", waitsFor: ["Q1"] });
+
+  assert.deepEqual(
+    ["Q1a", "Q1b", "Q2"].map((code) => board.waitingOn(code)),
+    [["Q1"], ["Q1"], ["Q1", "Q1a", "Q1b"]],
+  );
+  board.finalize("Q1", "the kernel's");
+  assert.deepEqual(
+    ["Q1a", "Q1b"].map((code) => board.waitingOn(code)),
+    [[], []],
+  );
+  assert.deepEqual(board.dependentsOf("Q1a"), []);
+
+  assert.throws(
+    () => board.ask({ question: "Which table?", parent: "Q1", waitsFor: ["Q2"] }),
+    /Q1c would wait for itself: Q1c waits for Q2 waits for Q1c/,
+  );
+  assert.equal(board.ask({ question: "Which table?", parent: "Q1" }).code, "Q1c");
+  board.ask({ question: "Anything else?", waitsFor: "all" });
+  assert.throws(() => board.ask({ question: "Before the rest?", waitsFor: ["Q3"] }), /Q4 would wait for itself/);
+});
+
+test("a dropped question holds back no answer in its tree, and shows as dropped with why", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which reader?" });
+  board.ask({ question: "Old: where does the call sit?", parent: "Q1" });
+  board.ask({ question: "New: where does the call sit?", parent: "Q1" });
+  board.finalize("Q1", "the kernel's");
+  board.finalize("Q1b", "on the layer");
+
+  assert.deepEqual(board.readyToSend("Q1"), []);
+  board.drop("Q1a", "replaced by Q1b");
+  assert.deepEqual(
+    board.readyToSend("Q1").map((question) => question.code),
+    ["Q1", "Q1b"],
+  );
+  const row = pageState(board, view()).sections[0].rows.find((row) => row.code === "Q1a");
+  assert.deepEqual([row.status, row.delivery], ["dropped", "dropped: replaced by Q1b"]);
+  assert.deepEqual(board.countOpen(), { open: 0, blocking: 0 });
+  assert.throws(() => board.drop("Q1", "x"), /Q1 is not open; only an open question can be dropped/);
+});
+
 test("a follow-up goes at most two levels below a top question", () => {
   const board = new QuestionBoard();
   board.ask({ question: "Where does the rebuild run?" });
@@ -1061,6 +1128,57 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
       /^answered for you: C\. JSON lines/i,
     );
     assert.ok(!texts.some((text) => text.startsWith("could not")), JSON.stringify(texts));
+  });
+
+  test("dropping a replaced question hands the session the answers it was holding back", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool three times, not blocking, one after the other: question 'Which format?'; then question 'Old: which codec?' with parent Q1; then question 'New: which codec?' with parent Q1. Then say only DONE.",
+    );
+    await pi.next(settled);
+    pi.prompt("@Q1 = Parquet");
+    await pi.waitForThread("Q1", (message) => message.text === "answer: Parquet");
+    pi.prompt("@Q1b = zstd");
+    await pi.waitForThread("Q1b", (message) => message.text === "answer: zstd");
+    const woke = pi.records.filter((record) => record.type === "message_end" && record.message.role === "custom");
+    pi.prompt(
+      "Q1b replaces Q1a. Drop Q1a with drop_question, why 'replaced by Q1b', then say only what the tool returned.",
+    );
+    const dropped = await pi.next(toolEnd("drop_question"));
+    await pi.next(settled);
+    pi.stop();
+
+    assert.equal(woke.length, 0);
+    assert.match(textOf(dropped.result), /Final answer to Q1 \(Which format\?\): Parquet/);
+    assert.match(textOf(dropped.result), /Final answer to Q1b \(New: which codec\?\): zstd/);
+  });
+
+  test("the session answers a question on the user's word, gets the released tree in the tool's result, and closes the window", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool twice, not blocking: question 'Which format?' with options CSV and Parquet; then question 'Which codec?' with parent Q1. Then say only DONE.",
+    );
+    await pi.next(settled);
+    pi.prompt("@Q1 b");
+    await pi.waitForThread("Q1", (message) => message.text === "answer: B. Parquet");
+    pi.prompt(
+      "My answer to Q1a is zstd. Record it with answer_question, then close the questions window with close_questions, then say only DONE.",
+    );
+    const answered = await pi.next(toolEnd("answer_question"));
+    const closed = await pi.next(toolEnd("close_questions"));
+    await pi.next(settled);
+    const thread = await pi.waitForThread("Q1a", (message) => message.text.startsWith("relayed: "));
+    pi.stop();
+
+    assert.match(textOf(answered.result), /Final answer to Q1 \(Which format\?\): B\. Parquet/);
+    assert.match(textOf(answered.result), /Final answer to Q1a \(Which codec\?\): .*zstd/i);
+    assert.equal(textOf(closed.result), "The questions window is closed.");
+    assert.match(thread.at(-1).text, /^relayed: .*zstd/i);
+    // The session answered itself, so no message about it wakes the session.
+    assert.equal(
+      pi.records.filter((record) => record.type === "message_end" && record.message.role === "custom").length,
+      0,
+    );
   });
 
   test("a line that starts with @Q1 goes to the question's agent, never to the session", async () => {

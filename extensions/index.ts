@@ -93,6 +93,8 @@ class QuestionSession {
     this.registerAsk();
     this.registerReopen();
     this.registerSteering();
+    this.registerDrop();
+    this.registerAnswerAndClose();
     this.pi.on("input", async (event, ctx) => this.route(event.text, ctx));
     this.pi.registerCommand("questions", {
       description:
@@ -128,7 +130,10 @@ class QuestionSession {
           }),
         ),
         example: Type.Optional(
-          Type.String({ description: "Its own end-to-end example, as the user would write it, with its output" }),
+          Type.String({
+            description:
+              "Its own end-to-end example, as the user would write it, with its output, as markdown: code in a fenced block, such as ```ts; an example with no fence shows as one code block",
+          }),
         ),
         options: Type.Optional(
           Type.Array(
@@ -276,6 +281,96 @@ class QuestionSession {
           content: [{ type: "text" as const, text: `Section ${params.section}'s preamble is rewritten.` }],
           details: {},
         };
+      },
+    });
+  }
+
+  /**
+   * Registers the tool the session drops a question it no longer needs with, such as one a newer question replaced.
+   * Its result hands over the answers the dropped question was holding back.
+   */
+  private registerDrop(): void {
+    this.pi.registerTool({
+      name: "drop_question",
+      label: "Drop question",
+      description:
+        "Drops an open question you no longer need, such as one a newer question replaced, with why. An answer reaches you only once its question and every follow-up under it are answered or dropped, so an open question you replaced holds back the user's answers in its tree; the result returns any answers it released.",
+      promptGuidelines: [
+        "Use drop_question on an earlier question as soon as a newer one replaces it, so the user's answers in its tree reach you.",
+      ],
+      parameters: Type.Object({ code: Type.String(), why: Type.String() }),
+      execute: async (_id, params: { code: string; why: string }) => {
+        this.board.drop(params.code, params.why);
+        const ready = this.board.readyToSend(params.code);
+        this.board.markSent(ready.map((question) => question.code));
+        this.save();
+        const released = ready.length
+          ? this.releaseLines(ready, this.board.get(params.code).section ?? DEFAULT_SECTION)
+          : [
+              `${params.code} is dropped; ${this.board.heldUntil(params.code).join(", ") || "nothing else"} still open in its tree.`,
+            ];
+        return { content: [{ type: "text" as const, text: released.join("\n") }], details: {} };
+      },
+    });
+  }
+
+  /**
+   * Registers the tools the session answers a question with on the user's word, and closes the questions window with.
+   * An answer the session gives is not sent back to it as a message: the tool's result hands over the answers it
+   * released, or says what still holds them.
+   */
+  private registerAnswerAndClose(): void {
+    this.pi.registerTool({
+      name: "answer_question",
+      label: "Answer question",
+      description:
+        "Answers a question for the user, or replaces their answer, with the options they chose or their own words, when they tell you their answer in the conversation. The window shows it as answered by you on their word.",
+      promptGuidelines: [
+        "Use answer_question only when the user tells you their answer in the conversation, such as 'Q1a: skip it' or 'answer Q2 with B'; never on a guess, and never for an answer that reached you as a message, which the window already has.",
+      ],
+      parameters: Type.Object({
+        code: Type.String({ description: "The question's code, such as Q1a" }),
+        options: Type.Optional(Type.Array(Type.String(), { description: 'The letters the user chose, such as ["B"]' })),
+        own: Type.Optional(Type.String({ description: "The user's answer in their own words, when no option fits" })),
+        notes: Type.Optional(Type.String({ description: "Only what the user added to their choice, in their words" })),
+      }),
+      execute: async (_id, params: AgentAnswer & { code: string }) => {
+        this.board.requireAnswerable(params.code);
+        const picks = (params.options ?? []).map((letter) => letter.trim().toUpperCase().charCodeAt(0) - 65);
+        const answer = params.own?.trim() || this.board.choiceAnswer(params.code, picks);
+        const question = this.board.get(params.code);
+        // The answer the question already has needs no second record, and wakes nothing.
+        if (question.status === "final" && question.answer === this.board.resolveAnswer(params.code, answer))
+          return {
+            content: [{ type: "text" as const, text: `${params.code} already has that answer: ${question.answer}.` }],
+            details: {},
+          };
+        if (question.status === "final") {
+          const dependents = this.board.dependentsOf(params.code);
+          this.board.replace(params.code, answer, params.notes, "session");
+          this.reopenDependents(params.code, dependents, "changed");
+        } else this.board.finalize(params.code, answer, params.notes, "session");
+        const ready = this.board.readyToSend(params.code);
+        this.board.markSent(ready.map((released) => released.code));
+        this.save();
+        const lines = ready.length
+          ? this.releaseLines(ready, question.section ?? DEFAULT_SECTION)
+          : [
+              `${params.code} is answered: ${question.answer}. Its tree still waits for ${this.board.heldUntil(params.code).join(", ")}.`,
+            ];
+        return { content: [{ type: "text" as const, text: lines.join("\n") }], details: {} };
+      },
+    });
+    this.pi.registerTool({
+      name: "close_questions",
+      label: "Close questions window",
+      description:
+        "Closes the user's questions window. The questions stay; the status line or an @Q1 line opens it again.",
+      parameters: Type.Object({}),
+      execute: async () => {
+        this.window.close();
+        this.refresh();
+        return { content: [{ type: "text" as const, text: "The questions window is closed." }], details: {} };
       },
     });
   }

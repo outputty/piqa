@@ -1,5 +1,5 @@
-/** Whether a question still waits for the user's final answer. */
-export type QuestionStatus = "open" | "final";
+/** Whether a question still waits for the user's final answer, has one, or was dropped by the session that asked it. */
+export type QuestionStatus = "open" | "final" | "dropped";
 
 /** One line of a question's thread: the user, the question's agent, or the session that asked it. */
 export interface ThreadMessage {
@@ -94,8 +94,8 @@ export interface Revision {
   exclusive?: string[][];
 }
 
-/** Who gave an answer: the user, or the question's agent on the user's word. */
-export type AnswerBy = "user" | "agent";
+/** Who gave an answer: the user, or the question's agent or the asking session on the user's word. */
+export type AnswerBy = "user" | "agent" | "session";
 
 /** The questions one question waits for: their codes, or `all` for every other question on the board. */
 export type WaitsFor = string[] | "all";
@@ -216,6 +216,13 @@ export class QuestionBoard {
       thread: [],
     };
     this.questions.set(question.code, question);
+    try {
+      this.requireNoLoop(question);
+    } catch (error) {
+      // A refused question leaves the board as it was, so its code is free for the next ask.
+      this.questions.delete(question.code);
+      throw error;
+    }
     // Only a top question names its section, so only its preamble describes it.
     if (input.preamble && input.parent === undefined) this.sectionOf(question.section!).preamble = input.preamble;
     return question;
@@ -406,19 +413,54 @@ export class QuestionBoard {
     this.addMessage(code, { from: "session", text: `reopened: ${why}` });
   }
 
-  /**
-   * Lists the unanswered questions a question still waits for. A named question counts with its follow-ups, which
-   * refine it; `all` covers every other question except those that also wait for all, which would wait for each other.
-   */
+  /** Lists the unanswered questions a question still waits for. */
   waitingOn(code: string): string[] {
-    const waitsFor = this.get(code).waitsFor;
-    if (!waitsFor) return [];
-    const others = [...this.questions.values()].filter((question) => question.code !== code);
-    const awaited =
-      waitsFor === "all"
-        ? others.filter((question) => question.waitsFor !== "all")
-        : others.filter((question) => waitsFor.some((awaited) => this.rootsAt(question.code, awaited)));
-    return awaited.filter((question) => question.status === "open").map((question) => question.code);
+    const waiter = this.get(code);
+    return [...this.questions.values()]
+      .filter((other) => other.status === "open" && this.awaits(waiter, other))
+      .map((other) => other.code);
+  }
+
+  /**
+   * Tells whether one question waits for another. A named question counts with its follow-ups, which refine it,
+   * except where the waiter is one of those follow-ups: it then waits for the named question alone, or siblings that
+   * wait for their parent would wait for each other. `all` covers every other question except those that also wait
+   * for all, which would wait for each other.
+   */
+  private awaits(waiter: Question, other: Question): boolean {
+    const waitsFor = waiter.waitsFor;
+    if (!waitsFor || other.code === waiter.code) return false;
+    if (waitsFor === "all") return other.waitsFor !== "all";
+    return waitsFor.some(
+      (named) => this.rootsAt(other.code, named) && (other.code === named || !this.rootsAt(waiter.code, named)),
+    );
+  }
+
+  /**
+   * Checks that a question's waits close no loop, where it would wait, through others, for itself.
+   *
+   * Raises:
+   *   Error: naming the loop, since none of its questions could ever be answered.
+   */
+  private requireNoLoop(start: Question): void {
+    const path: Question[] = [];
+    const visit = (question: Question): Question[] | undefined => {
+      if (path.includes(question)) return [...path.slice(path.indexOf(question)), question];
+      path.push(question);
+      for (const other of this.questions.values()) {
+        if (!this.awaits(question, other)) continue;
+        const loop = visit(other);
+        if (loop) return loop;
+      }
+      path.pop();
+      return undefined;
+    };
+    const loop = visit(start);
+    // A loop of waits never opens: each of its questions waits for the next.
+    if (loop)
+      throw new Error(
+        `${start.code} would wait for itself: ${loop.map((question) => question.code).join(" waits for ")}`,
+      );
   }
 
   /**
@@ -435,13 +477,9 @@ export class QuestionBoard {
 
   /** Lists the answered questions that wait for this one, so reopening it can reopen them too. */
   dependentsOf(code: string): string[] {
+    const awaited = this.get(code);
     return [...this.questions.values()]
-      .filter((question) => question.code !== code && question.status === "final" && question.waitsFor)
-      .filter((question) =>
-        question.waitsFor === "all"
-          ? this.get(code).waitsFor !== "all"
-          : question.waitsFor!.some((awaited) => this.rootsAt(code, awaited)),
-      )
+      .filter((question) => question.status === "final" && this.awaits(question, awaited))
       .map((question) => question.code);
   }
 
@@ -547,6 +585,21 @@ export class QuestionBoard {
     question.notes = undefined;
   }
 
+  /**
+   * Drops an open question the session no longer needs, such as one a newer question replaced, so it holds back no
+   * answer in its tree; its thread says why.
+   *
+   * Raises:
+   *   Error: when the question is not open, since only an unanswered question can be dropped.
+   */
+  drop(code: string, why: string): void {
+    const question = this.get(code);
+    // An answered question is the user's decision; the session sends it back with reopen_question instead.
+    if (question.status !== "open") throw new Error(`${code} is not open; only an open question can be dropped`);
+    question.status = "dropped";
+    this.addMessage(code, { from: "session", text: `dropped: ${why}` });
+  }
+
   /** Lists the open questions in the tree of a question's top question, which hold its answer back from the session. */
   heldUntil(code: string): string[] {
     return this.branch(this.get(this.rootOf(code)), 0)
@@ -634,6 +687,7 @@ function letterOf(options: QuestionOption[], label: string): string {
 function answerMessage(answer: string, notes: string | undefined, by: AnswerBy): ThreadMessage {
   const text = answer + (notes ? ` - ${notes}` : "");
   if (by === "agent") return { from: "agent", text: `answered for you: ${text}` };
+  if (by === "session") return { from: "session", text: `relayed: ${text}` };
   return { from: "user", text: `answer: ${text}` };
 }
 
