@@ -10,6 +10,7 @@ import type {
   PageRow,
   PageSectionPage,
   PageState,
+  PageSummaryPage,
 } from "../page.ts";
 
 declare global {
@@ -90,6 +91,8 @@ function App({ state }: { state: PageState }) {
             <Page key={state.page.code} question={state.page} />
           ) : state.section ? (
             <SectionPage key={"§" + state.section.name} section={state.section} />
+          ) : state.summary ? (
+            <SummaryPage summary={state.summary} />
           ) : (
             <div class="scroll flex-1 overflow-auto">
               <p class="measure pt-10 text-muted">Open a question from the sidebar.</p>
@@ -153,6 +156,16 @@ function Sidebar({ state }: { state: PageState }) {
   return (
     <>
       <div class="flex-1 overflow-auto px-2 py-2.5">
+        <div
+          class={cx(
+            "summary-link mb-2 flex cursor-pointer items-baseline gap-1.5 rounded-md px-2 py-0.5 font-semibold hover:bg-line",
+            state.isSummaryOpen && "selected bg-line",
+          )}
+          onClick={() => send({ action: "openSummary" })}
+        >
+          <span class="w-3 shrink-0 text-accent">★</span>
+          <span>Summary</span>
+        </div>
         {state.sections.length === 0 && (
           <p class="text-muted">{state.hideAnswered ? "Every question is answered." : "No questions yet."}</p>
         )}
@@ -304,6 +317,52 @@ function Page({ question }: { question: PageQuestion }) {
         </article>
       </div>
       <QuestionComposer question={question} />
+    </>
+  );
+}
+
+// The executive summary is the page the user steers the whole solution from: the session's summary of the decisions,
+// what the user said to steer it, and the Ask box, whose words go to the session itself.
+function SummaryPage({ summary }: { summary: PageSummaryPage }) {
+  const key = "★summary";
+  const submit = () => {
+    const text = draftOf(key).text.trim();
+    if (!text) return false;
+    send({ action: "steer", text });
+    return true;
+  };
+  return (
+    <>
+      <div class="scroll flex-1 overflow-auto">
+        <article class="measure pt-10 pb-12">
+          <h1 class="question mt-1 mb-1 text-[40px] leading-tight font-bold">Summary</h1>
+          <p class="updated mb-5 text-sm text-muted">
+            {summary.at
+              ? "Updated " + clock(summary.at) + (summary.after ? " after " + summary.after : "")
+              : "The session writes the summary once a section's work is done."}
+          </p>
+          {summary.html && <Markdown html={summary.html} />}
+          <Part title="Steering">
+            {summary.exchanges.length === 0 && (
+              <p class="text-muted">Nothing steered yet: tell the session below what to change across the solution.</p>
+            )}
+            {summary.exchanges.map((exchange, index) => (
+              <Exchange
+                key={index}
+                owner={key}
+                exchange={exchange}
+                index={index}
+                isLatest={index === summary.exchanges.length - 1}
+              />
+            ))}
+          </Part>
+        </article>
+      </div>
+      <Composer
+        draftKey={key}
+        placeholder="Steer the whole solution: the session changes its questions, sections and work · Enter sends"
+        submit={submit}
+      />
     </>
   );
 }

@@ -66,6 +66,7 @@ function startPi({ cwd = mkdtempSync(join(tmpdir(), "questions-")), agentDir = s
     agentDir,
     records,
     prompt: (message) => child.stdin.write(JSON.stringify({ type: "prompt", message }) + "\n"),
+    raw: (command) => child.stdin.write(JSON.stringify(command) + "\n"),
     next: (match) => new Promise((resolve) => waiting.push({ match, resolve })),
     stop: () => child.stdin.end(),
     /** Polls the stored board until a question's thread has a message that matches. */
@@ -299,6 +300,29 @@ test("a section takes its preamble from its first question's ask, lists its ques
     new QuestionBoard(board.snapshot(), board.sectionSnapshot()).sectionOf("Export").preamble,
     "We add a Parquet export to the bronze layer, where tenants are split.",
   );
+});
+
+test("the executive summary keeps the session's latest summary, the section it followed, and the user's steering", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which format?", section: "Export" });
+  board.writeSummary("## Export\nParquet with zstd.", "Export");
+  board.addSteer("use snappy everywhere");
+  board.writeSummary("## Export\nParquet with snappy.");
+
+  const { summary, isSummaryOpen } = pageState(board, view({ isSummaryOpen: true }));
+  assert.equal(isSummaryOpen, true);
+  assert.equal(summary.html, "<h2>Export</h2>\n<p>Parquet with snappy.</p>\n");
+  assert.equal(summary.after, undefined);
+  assert.deepEqual(
+    summary.exchanges.map((exchange) => exchange.entries.map((entry) => [entry.title, entry.html])),
+    [
+      [["Session", "<p>rewrote the summary after Export</p>\n"]],
+      [["You", "<p>use snappy everywhere</p>\n"]],
+      [["Session", "<p>rewrote the summary</p>\n"]],
+    ],
+  );
+  const restored = new QuestionBoard(board.snapshot(), board.sectionSnapshot(), board.summarySnapshot());
+  assert.equal(restored.getSummary().text, "## Export\nParquet with snappy.");
 });
 
 test("several options can be picked when the question allows it, options in an exclusive group cannot be picked together, and the agent's revision rewrites an open question", () => {
@@ -642,6 +666,53 @@ test("the window page opens a section from the sidebar, shows its preamble with 
   assert.deepEqual(row, { action: "open", code: "Q1a" });
 });
 
+test("the window page opens the summary from the top of the sidebar, shows when it was written, and its Ask box steers the session", async (t) => {
+  const html = pageHtml();
+  const board = new QuestionBoard();
+  board.ask({ question: "Which format?", section: "Export" });
+  board.writeSummary("Parquet with **zstd**.", "Export");
+  const win = open(html, { hidden: true, width: 800, height: 600 });
+  // A failed step must still close the window, or its process keeps the test run alive.
+  t.after(() => win.close());
+  await new Promise((resolve) => win.on("ready", resolve));
+  const nextMessage = () => new Promise((resolve) => win.once("message", resolve));
+  const run = async (js) => {
+    const message = nextMessage();
+    win.send(
+      `(async () => { const tick = () => new Promise((resolve) => setTimeout(resolve, 20)); ${js} })().catch((error) => glimpse.send({ error: String(error) }))`,
+    );
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`no answer to: ${js.slice(0, 80)}`)), 5000),
+    );
+    return Promise.race([message, timeout]);
+  };
+
+  win.send(`render(${JSON.stringify(pageState(board, view()))})`);
+  const opened = await run(`document.querySelector(".sidebar .summary-link").click()`);
+  win.send(`render(${JSON.stringify(pageState(board, view({ isSummaryOpen: true })))})`);
+  const page = await run(`{
+    await tick();
+    glimpse.send({
+      title: document.querySelector("h1").textContent,
+      updated: document.querySelector(".updated").textContent,
+      body: document.querySelector("article > .md").innerHTML,
+      selected: document.querySelector(".summary-link").classList.contains("selected"),
+    });
+  }`);
+  const steer = await run(
+    `const box = document.querySelector(".bottom textarea"); box.value = "use snappy everywhere"; box.dispatchEvent(new Event("input")); box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }))`,
+  );
+
+  assert.deepEqual(opened, { action: "openSummary" });
+  assert.deepEqual(page, {
+    title: "Summary",
+    updated: `Updated ${new Date(board.getSummary().at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} after Export`,
+    body: "<p>Parquet with <strong>zstd</strong>.</p>\n",
+    selected: true,
+  });
+  assert.deepEqual(steer, { action: "steer", text: "use snappy everywhere" });
+});
+
 test("the window page lays a question out as a report, its lead and example with no heading, each option as a subsection and then the discussion, and keeps an excluded option from being picked", async (t) => {
   const html = pageHtml();
   const board = new QuestionBoard();
@@ -917,6 +988,26 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     assert.doesNotMatch(tree, /Every question in section/);
     assert.match(section, /Final answer to Q2 \(Where do files land\?\): S3/);
     assert.match(section, /Every question in section Export is answered\. Start that section's work now/);
+  });
+
+  test("the session writes the executive summary and rewrites a section's preamble, which land in the stored set", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool once: question 'Which format?', section Export, not blocking. Then call revise_section with section Export and preamble exactly 'We add a Parquet export.' Then call write_summary with summary exactly 'Export: Parquet.' and after Export. Then say only DONE.",
+    );
+    await pi.next(toolEnd("write_summary"));
+    await pi.next(settled);
+    const id = "entries";
+    const response = pi.next((record) => record.id === id);
+    pi.raw({ id, type: "get_entries" });
+    const { data } = await response;
+    pi.stop();
+
+    const stored = data.entries
+      .filter((entry) => entry.type === "custom" && entry.customType === "questions")
+      .at(-1).data;
+    assert.equal(stored.sections[0].preamble, "We add a Parquet export.");
+    assert.deepEqual([stored.summary.text, stored.summary.after], ["Export: Parquet.", "Export"]);
   });
 
   test("a line that starts with @Q1 goes to the question's agent, never to the session", async () => {

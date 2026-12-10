@@ -15,6 +15,7 @@ import {
   type Question,
   type Revision,
   type Section,
+  type Summary,
   type ThreadMessage,
 } from "./board.ts";
 import { pageState, SECTION_KEY, type PageMessage } from "./page.ts";
@@ -25,6 +26,8 @@ import { QuestionWindow } from "./window.ts";
 import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 
 const ENTRY_TYPE = "questions";
+/** The key of the summary page's steering among question codes, in the summaries being written. */
+const SUMMARY_KEY = "★summary";
 const WIDGET_KEY = "questions";
 /** Starts an answer in the user's own words: `@Q1 = JSON lines`. */
 const OWN_ANSWER = /^=\s*/;
@@ -56,6 +59,8 @@ class QuestionSession {
   private active?: string;
   /** The section whose page is open in the window, in place of a question's. */
   private activeSection?: string;
+  /** Whether the executive summary's page is open in the window. */
+  private isSummaryOpen = false;
   private hideAnswered = false;
   private error?: string;
   private panelTui?: { requestRender(): void };
@@ -83,6 +88,7 @@ class QuestionSession {
     });
     this.registerAsk();
     this.registerReopen();
+    this.registerSteering();
     this.pi.on("input", async (event, ctx) => this.route(event.text, ctx));
     this.pi.registerCommand("questions", {
       description:
@@ -185,6 +191,85 @@ class QuestionSession {
               text: `${params.code} is open again${also}; each next answer arrives as a message once its follow-ups are answered.`,
             },
           ],
+          details: {},
+        };
+      },
+    });
+  }
+
+  /**
+   * Registers the tools the session keeps the executive summary with and acts on the user's steering: it rewrites the
+   * summary, an open question, or a section's preamble.
+   */
+  private registerSteering(): void {
+    this.pi.registerTool({
+      name: "write_summary",
+      label: "Write summary",
+      description:
+        "Rewrites the executive summary in the user's questions window: the decisions so far by section, what each spike found, and the questions still open. The user steers the whole solution from it.",
+      promptGuidelines: [
+        "Use write_summary after a section's work or spike is done, and after acting on the user's steering, so the summary always shows the decisions as they stand.",
+      ],
+      parameters: Type.Object({
+        summary: Type.String({
+          description: "The whole summary, markdown: decisions by section, spike findings, open questions",
+        }),
+        after: Type.Optional(
+          Type.String({ description: "The section whose finished work it follows, such as Export" }),
+        ),
+      }),
+      execute: async (_id, params: { summary: string; after?: string }) => {
+        this.board.writeSummary(params.summary, params.after);
+        this.save();
+        return {
+          content: [{ type: "text" as const, text: "The summary in the user's window is rewritten." }],
+          details: {},
+        };
+      },
+    });
+    this.pi.registerTool({
+      name: "revise_question",
+      label: "Revise question",
+      description:
+        "Rewrites an open question in the user's window, when the user's steering changes it: its title, description, example or options. Pass only what changes.",
+      parameters: Type.Object({
+        code: Type.String({ description: "The code of the question, such as Q2" }),
+        question: Type.Optional(Type.String({ description: "Its new title: one short sentence, markdown" })),
+        description: Type.Optional(Type.String({ description: "Its new lead under the title, markdown" })),
+        example: Type.Optional(Type.String({ description: "Its new end-to-end example, markdown" })),
+        options: Type.Optional(
+          Type.Array(
+            Type.Object({
+              label: Type.String(),
+              detail: Type.Optional(Type.String()),
+              context: Type.Optional(Type.String()),
+            }),
+            { description: "The whole new list of options, which replaces the old one" },
+          ),
+        ),
+      }),
+      execute: async (_id, { code, ...revision }: Revision & { code: string }) => {
+        this.board.revise(code, revision);
+        this.save();
+        return {
+          content: [{ type: "text" as const, text: `${code} is rewritten in the user's window.` }],
+          details: {},
+        };
+      },
+    });
+    this.pi.registerTool({
+      name: "revise_section",
+      label: "Revise section",
+      description: "Rewrites a section's preamble in the user's window, when the user's steering changes its context.",
+      parameters: Type.Object({
+        section: Type.String({ description: "The section, such as Export" }),
+        preamble: Type.String({ description: "Its new preamble, markdown" }),
+      }),
+      execute: async (_id, params: { section: string; preamble: string }) => {
+        this.board.revisePreamble(params.section, params.preamble);
+        this.save();
+        return {
+          content: [{ type: "text" as const, text: `Section ${params.section}'s preamble is rewritten.` }],
           details: {},
         };
       },
@@ -432,7 +517,7 @@ class QuestionSession {
       `Check each against what you know. If one conflicts with a fact, a principle or the code, call reopen_question with its code and why; otherwise start the work these answers unblock, with a spike where one settles a fact, while the user answers the rest.`,
       ...(isSectionDone
         ? [
-            `Every question in section ${section} is answered. Start that section's work now, while the user answers the other sections.`,
+            `Every question in section ${section} is answered. Start that section's work now, while the user answers the other sections. When that work, or its spike, is done, rewrite the summary with write_summary, after ${section}.`,
           ]
         : []),
     ];
@@ -463,6 +548,7 @@ class QuestionSession {
     this.board.requireAnswerable(code);
     this.active = code;
     this.activeSection = undefined;
+    this.isSummaryOpen = false;
     if (!rest) return this.openWindow();
     if (OWN_ANSWER.test(rest)) return this.answer(code, this.ownAnswer(rest));
     // An option's letter first, such as `@Q1 B keep the old CSV too`, answers with that option and the notes after it.
@@ -546,14 +632,20 @@ class QuestionSession {
           data?: {
             questions?: Question[];
             sections?: Section[];
+            summary?: Summary;
             hideAnswered?: boolean;
           };
         }
       | undefined;
-    this.board = new QuestionBoard(stored?.data?.questions ?? [], stored?.data?.sections ?? []);
+    this.board = new QuestionBoard(
+      stored?.data?.questions ?? [],
+      stored?.data?.sections ?? [],
+      stored?.data?.summary ?? { thread: [] },
+    );
     this.hideAnswered = stored?.data?.hideAnswered ?? false;
     this.active = undefined;
     this.activeSection = undefined;
+    this.isSummaryOpen = false;
     this.panelTui = undefined;
     this.refresh();
   }
@@ -563,6 +655,7 @@ class QuestionSession {
     this.pi.appendEntry(ENTRY_TYPE, {
       questions: this.board.snapshot(),
       sections: this.board.sectionSnapshot(),
+      summary: this.board.summarySnapshot(),
       ...this.viewState(),
     });
     this.store?.save(this.record());
@@ -583,6 +676,11 @@ class QuestionSession {
       for (const round of rounds.filter((round) => !round.messages[0].summary))
         this.summarize(question.code, round.number, round.messages, ctx);
     }
+    for (const round of this.board
+      .summaryRounds()
+      .slice(0, -1)
+      .filter((round) => !round.messages[0].summary))
+      this.summarize(SUMMARY_KEY, round.number, round.messages, ctx);
     for (const section of this.board.sectionSnapshot()) {
       const rounds = this.board.sectionRounds(section.name).slice(0, -1);
       for (const round of rounds.filter((round) => !round.messages[0].summary))
@@ -601,7 +699,9 @@ class QuestionSession {
     summarizeRound(messages, { cwd: ctx.cwd, model: summaryModel(available, session) })
       .then((summary) => {
         this.summarizing.delete(key);
-        if (code.startsWith(SECTION_KEY)) this.board.summarizeSection(code.slice(SECTION_KEY.length), round, summary);
+        if (code === SUMMARY_KEY) this.board.summarizeSteer(round, summary);
+        else if (code.startsWith(SECTION_KEY))
+          this.board.summarizeSection(code.slice(SECTION_KEY.length), round, summary);
         else this.board.summarize(code, round, summary);
         this.save();
       })
@@ -621,6 +721,7 @@ class QuestionSession {
       updatedAt: new Date().toISOString(),
       questions: this.board.snapshot(),
       sections: this.board.sectionSnapshot(),
+      summary: this.board.summarySnapshot(),
       ...this.viewState(),
     };
   }
@@ -673,7 +774,7 @@ class QuestionSession {
     // Two sets would collide on their codes, so a session with its own questions takes another set as context only.
     if (this.board.tree().length > 0)
       throw new Error("This session has questions of its own; use /questions context to read another set");
-    this.board = new QuestionBoard(record.questions, record.sections ?? []);
+    this.board = new QuestionBoard(record.questions, record.sections ?? [], record.summary ?? { thread: [] });
     this.hideAnswered = record.hideAnswered ?? false;
     this.save();
     ctx.ui.notify(`Resumed ${record.questions.length} questions from ${record.sessionId}`, "info");
@@ -728,6 +829,7 @@ class QuestionSession {
     return pageState(this.board, {
       active: this.active,
       activeSection: this.activeSection,
+      isSummaryOpen: this.isSummaryOpen,
       sessionContext: this.activeSection && ctx ? this.sessionContext(ctx) : undefined,
       thinking: this.thinking,
       hideAnswered: this.hideAnswered,
@@ -778,6 +880,8 @@ class QuestionSession {
     if (message.action === "chat") return this.address(message.code, message.text);
     if (message.action === "openSection") return this.openSection(message.name);
     if (message.action === "chatSection") return this.sendToSection(message.name, message.text);
+    if (message.action === "openSummary") return this.openSummary();
+    if (message.action === "steer") return this.steer(message.text);
     this.board.requireAnswerable(message.code);
     if (message.own !== undefined) return this.answer(message.code, this.ownAnswer("= " + message.own), message.notes);
     this.answer(message.code, this.board.choiceAnswer(message.code, message.options ?? []), message.notes);
@@ -788,7 +892,26 @@ class QuestionSession {
     this.board.sectionOf(name);
     this.activeSection = name;
     this.active = undefined;
+    this.isSummaryOpen = false;
     this.refresh();
+  }
+
+  /** Opens the executive summary's page in the window. */
+  private openSummary(): void {
+    this.isSummaryOpen = true;
+    this.active = undefined;
+    this.activeSection = undefined;
+    this.refresh();
+  }
+
+  /** Hands the user's steering from the summary page to the session, which owns the work it changes. */
+  private steer(text: string): void {
+    this.board.addSteer(text);
+    this.save();
+    this.wake("questions-steer", [
+      `The user steers the whole solution from the summary page: ${text}`,
+      "Act on it across the questions and your work: reopen answers it overturns with reopen_question, rewrite open questions with revise_question and section preambles with revise_section, ask new questions where needed, and correct the work built on what changed. Then rewrite the summary with write_summary.",
+    ]);
   }
 
   /** Answers an open question, or replaces the answer of an answered one. */

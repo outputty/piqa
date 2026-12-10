@@ -1,6 +1,6 @@
 import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Question, Section } from "./board.ts";
+import type { Question, Section, Summary } from "./board.ts";
 
 /** One session's questions and answers, as stored on disk. */
 export interface QuestionRecord {
@@ -14,6 +14,8 @@ export interface QuestionRecord {
   questions: Question[];
   /** The sections' preambles and discussions; a set stored before sections had pages has none. */
   sections?: Section[];
+  /** The executive summary and the user's steering; a set stored before the summary had a page has none. */
+  summary?: Summary;
   /** Whether the window hides answered questions. */
   hideAnswered?: boolean;
 }

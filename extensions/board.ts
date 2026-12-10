@@ -57,6 +57,17 @@ export interface Section {
   thread: ThreadMessage[];
 }
 
+/** The executive summary the session keeps of the whole solution, and what the user said to steer it. */
+export interface Summary {
+  /** The decisions by section, what each spike found, and what is still open, as markdown. */
+  text?: string;
+  /** When the session last wrote it, as an ISO time. */
+  at?: string;
+  /** The section whose finished work it was last written after. */
+  after?: string;
+  thread: ThreadMessage[];
+}
+
 /** What the ask tool passes in; the board assigns the code. */
 export interface AskInput {
   question: string;
@@ -119,11 +130,55 @@ export const MAX_DEPTH = 2;
 export class QuestionBoard {
   private readonly questions = new Map<string, Question>();
   private readonly sections = new Map<string, Section>();
+  private summary: Summary;
 
-  /** Restores a board from the questions and sections a session stored; a set stored before sections had pages has none. */
-  constructor(snapshot: Question[] = [], sections: Section[] = []) {
+  /**
+   * Restores a board from the questions, sections and summary a session stored; a set stored before sections and the
+   * summary had pages has neither.
+   */
+  constructor(snapshot: Question[] = [], sections: Section[] = [], summary: Summary = { thread: [] }) {
     for (const question of snapshot) this.questions.set(question.code, question);
     for (const section of sections) this.sections.set(section.name, section);
+    this.summary = summary;
+  }
+
+  /** Returns the executive summary and the user's steering. */
+  getSummary(): Summary {
+    return this.summary;
+  }
+
+  /** Replaces the executive summary with the session's new one, written after a section's work when one is named. */
+  writeSummary(text: string, after?: string): void {
+    this.summary.text = text;
+    this.summary.at = new Date().toISOString();
+    this.summary.after = after;
+    this.summary.thread.push({
+      from: "session",
+      text: `rewrote the summary${after ? ` after ${after}` : ""}`,
+      at: this.summary.at,
+    });
+  }
+
+  /** Adds what the user said to steer the whole solution, stamped with the time it was said. */
+  addSteer(text: string): void {
+    this.summary.thread.push({ from: "user", text, at: new Date().toISOString() });
+  }
+
+  /** Records the short summary of one round of the user's steering. */
+  summarizeSteer(round: number, summary: string): void {
+    const opening = this.summaryRounds()[round - 1]?.messages[0];
+    // A round can vanish when the user resumes another set while its summary is written.
+    if (opening) opening.summary = summary;
+  }
+
+  /** Splits the summary's steering into rounds, as a question's discussion is split. */
+  summaryRounds(): Round[] {
+    return splitRounds(this.summary.thread);
+  }
+
+  /** Returns the summary, for the session to store. */
+  summarySnapshot(): Summary {
+    return structuredClone(this.summary);
   }
 
   /**

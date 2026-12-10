@@ -11,6 +11,8 @@ export interface PageView {
   active?: string;
   /** The section whose page is open, in place of a question's. */
   activeSection?: string;
+  /** Whether the executive summary's page is open, in place of a question's or a section's. */
+  isSummaryOpen?: boolean;
   /** What the asking session was doing, which a section's page shows folded under its preamble. */
   sessionContext?: string;
   thinking: ReadonlySet<string>;
@@ -117,6 +119,14 @@ export interface PageSectionPage {
   exchanges: PageExchange[];
 }
 
+/** The executive summary's page: the session's summary of the whole solution and the user's steering. */
+export interface PageSummaryPage {
+  html?: string;
+  at?: string;
+  after?: string;
+  exchanges: PageExchange[];
+}
+
 /** Everything the window draws, as the JSON its `render` function takes. */
 export interface PageState {
   open: number;
@@ -129,6 +139,9 @@ export interface PageState {
   /** The open section's page. */
   section?: PageSectionPage;
   activeSection?: string;
+  /** The executive summary's page, while it is open. */
+  summary?: PageSummaryPage;
+  isSummaryOpen: boolean;
   error?: string;
 }
 
@@ -140,7 +153,9 @@ export type PageMessage =
   | { action: "undo"; code: string }
   | { action: "chat"; code: string; text: string }
   | { action: "openSection"; name: string }
-  | { action: "chatSection"; name: string; text: string };
+  | { action: "chatSection"; name: string; text: string }
+  | { action: "openSummary" }
+  | { action: "steer"; text: string };
 
 /**
  * Describes the board as the window draws it: the Questions tab's sections, answered questions left out when the user
@@ -160,6 +175,8 @@ export function pageState(board: QuestionBoard, view: PageView): PageState {
     active: view.active,
     section: view.activeSection ? sectionPage(board, view.activeSection, view) : undefined,
     activeSection: view.activeSection,
+    summary: view.isSummaryOpen ? summaryPage(board) : undefined,
+    isSummaryOpen: view.isSummaryOpen ?? false,
     error: view.error,
   };
 }
@@ -287,6 +304,21 @@ function sectionPage(board: QuestionBoard, name: string, view: PageView): PageSe
     rows: board.questionsIn(name).map((row) => pageRow(board, row, view)),
     thinking: view.thinking.has(SECTION_KEY + name),
     exchanges: board.sectionRounds(name).map((round) => ({
+      at: round.messages[0].at,
+      summary: round.messages[0].summary,
+      entries: round.messages.map(historyEntry),
+    })),
+  };
+}
+
+/** Describes the executive summary's page, the summary rendered to safe HTML. */
+function summaryPage(board: QuestionBoard): PageSummaryPage {
+  const summary = board.getSummary();
+  return {
+    html: summary.text ? renderMarkdown(summary.text) : undefined,
+    at: summary.at,
+    after: summary.after,
+    exchanges: board.summaryRounds().map((round) => ({
       at: round.messages[0].at,
       summary: round.messages[0].summary,
       entries: round.messages.map(historyEntry),
