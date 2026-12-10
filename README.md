@@ -68,4 +68,4 @@ pnpm format:check
 npm pack --dry-run
 ```
 
-To release, add a changeset with `pnpm changeset` in your branch. Merging it to `main` opens a **Version Packages** PR, and merging that publishes `@outputty/piqa` to npm through trusted publishing.
+To release, run `pnpm changeset` (patch for a fix, minor for new behaviour), then `pnpm changeset version` in the same PR; merging to `main` publishes to npm, tags `v<version>` and creates the GitHub Release through `.github/workflows/release.yml`.
