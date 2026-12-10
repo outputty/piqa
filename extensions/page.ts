@@ -252,6 +252,7 @@ const ENTRY_KINDS = [
   { prefix: "withdrew: ", title: "You undid" },
   { prefix: "reopened: ", title: "Session reopened" },
   { prefix: "revised: ", title: "Agent revised" },
+  { prefix: "answered for you: ", title: "Agent answered for you" },
 ];
 
 /** Labels one message of a thread by who said it and what it was, its words rendered to safe HTML. */

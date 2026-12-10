@@ -217,6 +217,22 @@ test("undoing an answer opens the question again, and its history names each ans
   ]);
 });
 
+test("an answer the question's agent gives on the user's word is titled as the agent's", () => {
+  const board = new QuestionBoard();
+  board.ask({ question: "Which export format?", options: [{ label: "CSV" }, { label: "Parquet" }] });
+  board.addMessage("Q1", { from: "user", text: "B is fine, pick it" });
+  board.finalize("Q1", "b", "compress with zstd", "agent");
+
+  const [exchange] = pageState(board, view({ active: "Q1" })).page.exchanges;
+  assert.deepEqual(
+    exchange.entries.map((entry) => [entry.from, entry.title, entry.html]),
+    [
+      ["user", "You", "<p>B is fine, pick it</p>\n"],
+      ["agent", "Agent answered for you", "<p>B. Parquet - compress with zstd</p>\n"],
+    ],
+  );
+});
+
 test("several options can be picked when the question allows it, options in an exclusive group cannot be picked together, and the agent's revision rewrites an open question", () => {
   const board = new QuestionBoard();
   board.ask({ question: "Which format?", options: [{ label: "CSV" }, { label: "Parquet" }] });
@@ -724,6 +740,27 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     assert.equal(thread[1].summary, undefined);
   });
 
+  test("the question's agent answers for the user when their message states the choice, and the session hears the answer", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool once: question 'Which export format?', options CSV and Parquet, not blocking. Then say only the code it returned.",
+    );
+    await pi.next(toolEnd("ask"));
+    await pi.next(settled);
+
+    const waking = pi.next((record) => record.type === "message_end" && record.message.role === "custom");
+    pi.prompt("@Q1 Parquet is fine, but compress it with zstd. Pick it for me.");
+    const thread = await pi.waitForThread("Q1", (message) => message.text.startsWith("answered for you: "));
+    const woke = await waking;
+    pi.stop();
+
+    assert.match(
+      thread.find((message) => message.text.startsWith("answered for you: ")).text,
+      /^answered for you: B\. Parquet/,
+    );
+    assert.match(JSON.stringify(woke.message.content), /Final answer to Q1 \(Which export format\?\): B\. Parquet/);
+  });
+
   test("a line that starts with @Q1 goes to the question's agent, never to the session", async () => {
     const pi = startPi();
     pi.prompt(
@@ -832,6 +869,7 @@ describe("a question's agent", { timeout: 120_000 }, () => {
           resolve();
         },
         onRevise: () => {},
+        onAnswer: () => {},
       });
       agent.send("Reply with the single word PONG and nothing else.");
     });
@@ -858,6 +896,7 @@ describe("a question's agent", { timeout: 120_000 }, () => {
           resolve();
         },
         onRevise: (revision) => revisions.push(revision),
+        onAnswer: () => {},
       });
       agent.send(
         'You are the agent of the question "Which format?". The user says it is unclear. Call revise_question once with question set to exactly "Which export file format?" and nothing else, then reply DONE.',
@@ -886,6 +925,7 @@ describe("a question's agent", { timeout: 120_000 }, () => {
           resolve();
         },
         onRevise: (revision) => revisions.push(revision),
+        onAnswer: () => {},
       });
       agent.send(
         'You are the agent of question Q1, "Which export format?", with options CSV and Parquet. The user says: expand the context, I do not know why this matters. Revise the question with revise_question once, then reply DONE.',

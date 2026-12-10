@@ -4,7 +4,7 @@ import type { Revision } from "./board.ts";
 
 /** The environment flag a question agent runs under, so it registers no questions panel of its own. */
 export const QUESTION_AGENT_ENV = "OUTPUTTY_QUESTION_AGENT";
-/** The extension that gives a question's agent its `revise_question` tool. */
+/** The extension that gives a question's agent its `revise_question` and `answer_question` tools. */
 const REVISE_EXTENSION = fileURLToPath(new URL("./revise.ts", import.meta.url));
 
 /** How a question agent is started and where its replies go. */
@@ -16,6 +16,15 @@ export interface QuestionAgentOptions {
   onError: (message: string) => void;
   /** Called with each revision the agent makes to its question with `revise_question`. */
   onRevise: (revision: Revision) => void;
+  /** Called when the agent answers its question for the user with `answer_question`. */
+  onAnswer: (answer: AgentAnswer) => void;
+}
+
+/** The answer a question's agent gives for the user: option letters or the user's own words, and their notes. */
+export interface AgentAnswer {
+  options?: string[];
+  own?: string;
+  notes?: string;
 }
 
 /**
@@ -88,7 +97,7 @@ export class QuestionAgent {
       error?: string;
       message?: { role?: string; content?: { type: string; text?: string }[] };
       toolName?: string;
-      args?: Revision;
+      args?: Revision & AgentAnswer;
     };
     try {
       record = JSON.parse(line);
@@ -102,6 +111,8 @@ export class QuestionAgent {
     // The tool itself only acknowledges; the revision takes effect here, in the session that owns the question.
     if (record.type === "tool_execution_start" && record.toolName === "revise_question" && record.args)
       this.options.onRevise(record.args);
+    if (record.type === "tool_execution_start" && record.toolName === "answer_question" && record.args)
+      this.options.onAnswer(record.args);
     if (record.type === "agent_settled") this.finishReply();
   }
 

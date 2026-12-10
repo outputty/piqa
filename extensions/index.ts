@@ -6,8 +6,15 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
-import { QuestionAgent, QUESTION_AGENT_ENV } from "./agent.ts";
-import { QuestionBoard, type AskInput, type Question, type Revision, type ThreadMessage } from "./board.ts";
+import { QuestionAgent, QUESTION_AGENT_ENV, type AgentAnswer } from "./agent.ts";
+import {
+  QuestionBoard,
+  type AnswerBy,
+  type AskInput,
+  type Question,
+  type Revision,
+  type ThreadMessage,
+} from "./board.ts";
 import { pageState, type PageMessage } from "./page.ts";
 import { readAddressed, readOptionAnswer, statusLine, type WindowState } from "./panel.ts";
 import { describeRecord, QuestionStore, type QuestionRecord } from "./store.ts";
@@ -228,6 +235,7 @@ class QuestionSession {
       onReply: (text) => this.receive(code, text),
       onError: (message) => this.fail(code, message),
       onRevise: (revision) => this.revise(code, revision),
+      onAnswer: (answer) => this.answerFor(code, answer),
     });
     this.agents.set(code, agent);
     return agent;
@@ -253,6 +261,25 @@ class QuestionSession {
     this.save();
   }
 
+  /**
+   * Answers the question as its agent did on the user's word. The letters are read now, after any revision in the same
+   * turn; an answer the board refuses shows in the thread, since the agent already told the user it was sent.
+   */
+  private answerFor(code: string, given: AgentAnswer): void {
+    try {
+      this.board.requireAnswerable(code);
+      const picks = (given.options ?? []).map((letter) => letter.trim().toUpperCase().charCodeAt(0) - 65);
+      const answer = given.own?.trim() || this.board.choiceAnswer(code, picks);
+      this.answer(code, answer, given.notes, "agent");
+    } catch (error) {
+      this.board.addMessage(code, {
+        from: "agent",
+        text: `could not answer the question: ${(error as Error).message}`,
+      });
+      this.save();
+    }
+  }
+
   /** Shows an agent failure in the thread, where the user waits for its reply. */
   private fail(code: string, message: string): void {
     this.thinking.delete(code);
@@ -261,12 +288,13 @@ class QuestionSession {
     this.save();
   }
 
-  /** Records the final answer, ends the question's agent, and hands the answer to the session. */
-  private finalize(code: string, answer: string, notes?: string): void {
-    this.board.finalize(code, answer, notes);
-    this.agents.get(code)?.stop();
-    this.agents.delete(code);
-    this.thinking.delete(code);
+  /**
+   * Records the final answer and hands it to the session. The user's answer ends the question's agent; an answer the
+   * agent gave keeps it running, so it finishes telling the user what it did.
+   */
+  private finalize(code: string, answer: string, notes?: string, by: AnswerBy = "user"): void {
+    this.board.finalize(code, answer, notes, by);
+    if (by === "user") this.stopAgent(code);
     this.save();
     this.deliver(this.board.get(code));
   }
@@ -334,7 +362,7 @@ class QuestionSession {
   private brief(question: Question, text: string, ctx: ExtensionContext): string {
     const parent = question.parent ? this.board.get(question.parent) : undefined;
     return [
-      `You are the agent for question ${question.code}, asked by a pi session that keeps working while the user decides. Help the user decide: answer what they ask about this question, show examples, and run read-only checks or spikes that settle a fact. Edit no repo files. The user marks the answer final themselves. When the user's clarifying questions show that the question, its example or its options are unclear, incomplete or wrong, rewrite them with revise_question; the user is reading the question and sees the revision at once.`,
+      `You are the agent for question ${question.code}, asked by a pi session that keeps working while the user decides. Help the user decide: answer what they ask about this question, show examples, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user's clarifying questions show that the question, its example or its options are unclear, incomplete or wrong, rewrite them with revise_question, deleting wrong options; the user is reading the question and sees the revision at once. When the user's message states their choice, answer the question for them with answer_question; when their choice matches no option, offer to add it as a new option and answer once they agree.${question.status === "final" ? ` It is answered: ${question.answer}${question.notes ? " - " + question.notes : ""}; answer_question replaces that answer.` : ""}`,
       `Question ${question.code}: ${question.question}`,
       ...(question.description ? [`About it: ${question.description}`] : []),
       ...(question.example ? [`Example: ${question.example}`] : []),
@@ -612,20 +640,27 @@ class QuestionSession {
   }
 
   /** Answers an open question, or replaces the answer of an answered one. */
-  private answer(code: string, answer: string, notes?: string): void {
-    if (this.board.get(code).status === "final") return this.change(code, answer, notes);
-    this.finalize(code, answer, notes);
+  private answer(code: string, answer: string, notes?: string, by: AnswerBy = "user"): void {
+    if (this.board.get(code).status === "final") return this.change(code, answer, notes, by);
+    this.finalize(code, answer, notes, by);
+  }
+
+  /** Ends a question's agent, whose discussion is over once the user answers. */
+  private stopAgent(code: string): void {
+    this.agents.get(code)?.stop();
+    this.agents.delete(code);
+    this.thinking.delete(code);
   }
 
   /**
    * Replaces the user's answer with a new one, as undoing and answering again would, but tells the session once: what
    * the answer was, what it is now, and which answers that waited for it are open again.
    */
-  private change(code: string, answer: string, notes?: string): void {
+  private change(code: string, answer: string, notes?: string, by: AnswerBy = "user"): void {
     const question = this.board.get(code);
     const before = question.answer + (question.notes ? ` - ${question.notes}` : "");
     const dependents = this.board.dependentsOf(code);
-    this.board.replace(code, answer, notes);
+    this.board.replace(code, answer, notes, by);
     this.reopenDependents(code, dependents);
     this.save();
     this.tellChanged(this.board.get(code), before, dependents);

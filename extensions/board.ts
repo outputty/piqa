@@ -68,6 +68,9 @@ export interface Revision {
   exclusive?: string[][];
 }
 
+/** Who gave an answer: the user, or the question's agent on the user's word. */
+export type AnswerBy = "user" | "agent";
+
 /** The questions one question waits for: their codes, or `all` for every other question on the board. */
 export type WaitsFor = string[] | "all";
 
@@ -225,7 +228,7 @@ export class QuestionBoard {
    * Raises:
    *   Error: when the question is already final, since a second answer would hide which one the session acted on.
    */
-  finalize(code: string, answer: string, notes?: string): void {
+  finalize(code: string, answer: string, notes?: string, by: AnswerBy = "user"): void {
     const question = this.get(code);
     // The session acts on one final answer; reopening is how a question takes another.
     if (question.status === "final") throw new Error(`${code} is already answered: ${question.answer}`);
@@ -234,7 +237,7 @@ export class QuestionBoard {
     question.status = "final";
     question.answer = resolved;
     question.notes = notes || undefined;
-    this.addMessage(code, { from: "user", text: `answer: ${resolved}${notes ? ` - ${notes}` : ""}` });
+    this.addMessage(code, answerMessage(resolved, notes, by));
   }
 
   /**
@@ -243,14 +246,14 @@ export class QuestionBoard {
    * Raises:
    *   Error: when the question is still open, since there is no answer to replace.
    */
-  replace(code: string, answer: string, notes?: string): void {
+  replace(code: string, answer: string, notes?: string, by: AnswerBy = "user"): void {
     const question = this.get(code);
     // An open question takes its first answer through finalize.
     if (question.status === "open") throw new Error(`${code} has no answer to replace`);
     const resolved = this.resolveAnswer(code, answer);
     question.answer = resolved;
     question.notes = notes || undefined;
-    this.addMessage(code, { from: "user", text: `answer: ${resolved}${notes ? ` - ${notes}` : ""}` });
+    this.addMessage(code, answerMessage(resolved, notes, by));
   }
 
   /**
@@ -406,6 +409,13 @@ export class QuestionBoard {
     if (parent === undefined) return `Q${siblings + 1}`;
     return parent + String.fromCharCode(FIRST_CHILD_LETTER + siblings);
   }
+}
+
+/** Writes an answer into a question's thread, as the user's or as the agent's on the user's word. */
+function answerMessage(answer: string, notes: string | undefined, by: AnswerBy): ThreadMessage {
+  const text = answer + (notes ? ` - ${notes}` : "");
+  if (by === "agent") return { from: "agent", text: `answered for you: ${text}` };
+  return { from: "user", text: `answer: ${text}` };
 }
 
 /**
