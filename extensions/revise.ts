@@ -1,8 +1,14 @@
+import { readFileSync } from "node:fs";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Question, Section } from "./board.ts";
+import type { QuestionRecord } from "./store.ts";
 
 /** Says which page an agent serves, `question` or `section`, so it gets only that page's tools. */
 export const AGENT_SCOPE_ENV = "OUTPUTTY_AGENT_SCOPE";
+
+/** Names the file the asking session saves its questions to, which `read_questions` reads. */
+export const QUESTIONS_RECORD_ENV = "OUTPUTTY_QUESTIONS_RECORD";
 
 /**
  * Gives a page's agent its tools: a question's agent `revise_question` and `answer_question`, a section's agent
@@ -12,6 +18,7 @@ export const AGENT_SCOPE_ENV = "OUTPUTTY_AGENT_SCOPE";
 export default function registerRevise(pi: ExtensionAPI): void {
   const isSection = process.env[AGENT_SCOPE_ENV] === "section";
   registerOfferChoices(pi);
+  registerReadQuestions(pi);
   pi.registerTool({
     name: "revise_question",
     label: "Revise question",
@@ -135,4 +142,66 @@ function registerOfferChoices(pi: ExtensionAPI): void {
       details: {},
     }),
   });
+}
+
+/**
+ * Gives a page's agent every question of the asking session as it stands now: its section, the question it follows,
+ * whether it is answered and with what, its options and its discussion, and each section's preamble and discussion.
+ * The agent's brief holds only its own page and is sent once; this reads the record the session saves on every change.
+ */
+function registerReadQuestions(pi: ExtensionAPI): void {
+  const recordFile = process.env[QUESTIONS_RECORD_ENV];
+  // An agent started without the session's record has no board to read.
+  if (!recordFile) return;
+  pi.registerTool({
+    name: "read_questions",
+    label: "Read questions",
+    description:
+      "Reads every question the asking session put to the user, as it stands now: section, the question it follows, its answer or that it is open, its options and its discussion; and each section's preamble and discussion. Pass codes to read only some.",
+    promptGuidelines: [
+      "Use read_questions when the user points at another question or its answer, such as the one they just answered, or when this question depends on others; work from what they say, and never tell the user you cannot see another question.",
+    ],
+    parameters: Type.Object({
+      codes: Type.Optional(Type.Array(Type.String(), { description: 'Only these questions, such as ["Q1", "Q2"]' })),
+    }),
+    execute: async (_id, params: { codes?: string[] }) => {
+      const record = JSON.parse(readFileSync(recordFile, "utf8")) as QuestionRecord;
+      const wanted = record.questions.filter((question) => !params.codes || params.codes.includes(question.code));
+      const sections = params.codes ? [] : (record.sections ?? []).map(describeSection);
+      const text = [...wanted.map(describeQuestion), ...sections].filter(Boolean).join("\n\n");
+      return { content: [{ type: "text", text: text || "No questions yet." }], details: {} };
+    },
+  });
+}
+
+/** Writes one question as the user sees it, with its state and discussion. */
+function describeQuestion(question: Question): string {
+  const notes = question.notes ? " - " + question.notes : "";
+  const state = question.status === "final" ? "answered: " + question.answer + notes : "open";
+  const where =
+    (question.section ? " [" + question.section + "]" : "") +
+    (question.parent ? " (follows " + question.parent + ")" : "");
+  return [
+    question.code + where + ": " + question.question + " - " + state,
+    ...(question.description ? ["About it: " + question.description] : []),
+    ...question.options.map(
+      (option, index) =>
+        "Option " +
+        String.fromCharCode(65 + index) +
+        ": " +
+        option.label +
+        (option.detail ? " - " + option.detail : ""),
+    ),
+    ...question.thread.map((message) => message.from + ": " + message.text),
+  ].join("\n");
+}
+
+/** Writes a section's preamble and discussion, or nothing for a section with neither. */
+function describeSection(section: Section): string {
+  if (!section.preamble && section.thread.length === 0) return "";
+  return [
+    "Section " + section.name,
+    ...(section.preamble ? ["Preamble: " + section.preamble] : []),
+    ...section.thread.map((message) => message.from + ": " + message.text),
+  ].join("\n");
 }

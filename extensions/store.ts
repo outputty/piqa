@@ -74,7 +74,8 @@ export class QuestionStore {
   }
 
   /** Returns the file a session's record lives in. */
-  private pathOf(sessionId: string): string {
+  /** Returns the file a session's record is saved in, which its question agents read the board from. */
+  pathOf(sessionId: string): string {
     return join(this.dir, sessionId + ".json");
   }
 }

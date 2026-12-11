@@ -1403,6 +1403,25 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     );
   });
 
+  test("a question's agent reads the other questions and their answers, and infers its own from the one just answered", async () => {
+    const pi = startPi();
+    pi.prompt(
+      "Call the ask tool twice, not blocking, one call after the other: first question 'Which database does the app use?' with options Postgres and SQLite; then question 'Which Node.js driver package?' with options pg and better-sqlite3. Then say only DONE.",
+    );
+    await pi.next(settled);
+    pi.prompt("@Q1 = SQLite");
+    await pi.waitForThread("Q1", (message) => message.text === "answer: SQLite");
+
+    pi.prompt(
+      "@Q2 Look at the question I just answered and infer this one's answer from it. Say which option fits and why; don't pick it.",
+    );
+    const thread = await pi.waitForThread("Q2", (message) => message.from === "agent");
+    pi.stop();
+    const reply = thread.filter((message) => message.from === "agent").at(-1).text;
+    assert.match(reply, /better-sqlite3/, reply);
+    assert.match(reply, /SQLite/, reply);
+  });
+
   test("the question's agent answers for the user when their message states the choice, and the session hears the answer", async () => {
     const pi = startPi();
     pi.prompt(
