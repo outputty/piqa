@@ -1,6 +1,6 @@
 {
   "name": "@outputty/piqa",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Non-blocking Q&A extension for pi: ask, reopen_question, per-question and per-section agents, an executive summary to steer from, and a native Glimpse questions window.",
   "keywords": [
     "pi-package"

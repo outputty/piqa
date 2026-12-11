@@ -1,5 +1,11 @@
 # @outputty/piqa
 
+## 0.10.0
+
+### Minor Changes
+
+- A section's checks and spikes run in a background subagent the user can see, not in the section's hidden agent: `section_work` is removed, and a section's last answer asks the session to start one subagent on a cheaper model.
+
 ## 0.9.0
 
 ### Minor Changes

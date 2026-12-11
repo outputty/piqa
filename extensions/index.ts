@@ -61,8 +61,6 @@ class QuestionSession {
   private board = new QuestionBoard();
   private readonly agents = new Map<string, QuestionAgent>();
   private readonly thinking = new Set<string>();
-  /** Sections whose agent owes the session a report on work it was handed with `section_work`. */
-  private readonly reporting = new Set<string>();
   private readonly waiters = new Map<string, (answer: string) => void>();
   /** The rounds whose summary is being written, as `Q1:2`, so a save while one runs starts no second. */
   private readonly summarizing = new Set<string>();
@@ -102,7 +100,6 @@ class QuestionSession {
     });
     this.registerAsk();
     this.registerReopen();
-    this.registerSectionWork();
     this.registerSteering();
     this.registerDrop();
     this.registerAnswerAndClose();
@@ -186,33 +183,6 @@ class QuestionSession {
         ),
       }),
       execute: async (_id, params: AskInput, signal, _onUpdate, ctx) => this.ask(params, signal, ctx),
-    });
-  }
-
-  /** Registers the tool the session hands a section's checks and spikes to that section's agent with. */
-  private registerSectionWork(): void {
-    this.pi.registerTool({
-      name: "section_work",
-      label: "Section work",
-      description:
-        "Hands one section's checks, spikes and code reading to that section's agent, which runs on a cheaper model with a short context of its own, and returns at once; the agent's report arrives later as a message.",
-      promptGuidelines: [
-        "Use section_work for a section's checks, spikes and code reading rather than running them yourself: each of your own tool calls re-reads this session's whole history. Keep the decisions, the questions and the summary yourself.",
-        "Brief section_work with what to check, which fact a spike settles and which files to read: the section's agent sees the section's questions and answers, not this session.",
-      ],
-      parameters: Type.Object({
-        section: Type.String({ description: "The section whose agent does the work, such as Export" }),
-        brief: Type.String({ description: "What to check, which fact a spike settles, and which files to read" }),
-      }),
-      execute: async (_id, params: { section: string; brief: string }) => {
-        this.handToSection(params.section, params.brief);
-        return {
-          content: [
-            { type: "text", text: `Section ${params.section}'s agent has the work; its report arrives as a message.` },
-          ],
-          details: {},
-        };
-      },
     });
   }
 
@@ -565,24 +535,7 @@ class QuestionSession {
     agent.send(existing ? text : this.sectionBrief(name, text, ctx));
   }
 
-  /**
-   * Hands a section's checks and spikes to its agent, starting it with the section's brief the first time. Its next reply
-   * goes back to the session as a report, so the session keeps the decisions while the agent runs the tool calls.
-   */
-  private handToSection(name: string, brief: string): void {
-    const ctx = this.requireContext();
-    const key = SECTION_KEY + name;
-    this.board.addSectionMessage(name, { from: "session", text: brief });
-    this.save();
-    const existing = this.agents.get(key);
-    const agent = existing ?? this.startSectionAgent(name, ctx);
-    this.reporting.add(name);
-    this.thinking.add(key);
-    this.refresh();
-    agent.send(existing ? workRequest(brief) : this.sectionBrief(name, brief, ctx, "session"));
-  }
-
-  /** Starts the agent of one section, which rewrites its preamble and its questions, and does the work it is handed. */
+  /** Starts the agent of one section, which rewrites its preamble and its questions. */
   private startSectionAgent(name: string, ctx: ExtensionContext): QuestionAgent {
     const key = SECTION_KEY + name;
     const say = (text: string) => this.board.addSectionMessage(name, { from: "agent", text });
@@ -595,24 +548,12 @@ class QuestionSession {
         this.thinking.delete(key);
         say(text);
         this.save();
-        // A reply to work the session handed over is its report; a reply to the user stays in the section's discussion.
-        if (!this.reporting.delete(name)) return;
-        this.wake("section-report", [
-          `Section ${name}'s agent reports on the work you handed it:`,
-          text,
-          `Act on it without rerunning what it proved: reopen_question where it found a conflict, and ask a follow-up where it shows one is needed. Then rewrite the summary with write_summary, after ${name}, with each ticket as it now stands.`,
-        ]);
       },
       onError: (message) => {
         this.thinking.delete(key);
         this.agents.delete(key);
         say(message);
         this.save();
-        // The session waits for the report, so it hears the failure and can hand the work again.
-        if (this.reporting.delete(name))
-          this.wake("section-report", [
-            `Section ${name}'s agent failed: ${message}. Hand the work again with section_work.`,
-          ]);
       },
       onRevise: (revision) => this.reviseInSection(name, revision),
       onReviseSection: (preamble) => {
@@ -646,7 +587,7 @@ class QuestionSession {
   }
 
   /** Writes the brief a section's agent starts from: the preamble, the section's questions and the session's work. */
-  private sectionBrief(name: string, text: string, ctx: ExtensionContext, from: "user" | "session" = "user"): string {
+  private sectionBrief(name: string, text: string, ctx: ExtensionContext): string {
     const section = this.board.sectionOf(name);
     const questions = this.board.questionsIn(name).map(({ question }) => {
       const options = question.options.map((option, index) => `${String.fromCharCode(65 + index)}. ${option.label}`);
@@ -666,7 +607,7 @@ class QuestionSession {
               .join("\n")}`,
           ]
         : []),
-      from === "user" ? `The user says: ${text}` : workRequest(text),
+      `The user says: ${text}`,
     ].join("\n\n");
   }
 
@@ -720,7 +661,7 @@ class QuestionSession {
       `Check each against what you know, without running anything. If one conflicts with a fact, a principle or the code, call reopen_question with its code and why.`,
       // Each wake re-reads the session's whole history, so a section's work runs once, on its agent, at its last answer.
       isSectionDone
-        ? `Every question in section ${section} is answered. Hand that section's work to its agent with section_work: what to check against the code, and which fact a spike settles. Its report reaches you as a message; act on it then, while the user answers the other sections.`
+        ? `Every question in section ${section} is answered. Run that section's checks and spikes in one background subagent on a cheaper model, so the user sees it run: brief it with the section's questions and answers, what to check against the code, and which fact a spike settles. Act on its report when it arrives, while the user answers the other sections.`
         : `Otherwise reply in one line that you took them. Start no work, spike or summary yet: they run once, when section ${section}'s last answer arrives.`,
     ];
   }
@@ -1291,14 +1232,6 @@ function assertExamplesRunAlone({
 }): void {
   assertRunsAlone(example, "The example");
   for (const option of options ?? []) assertRunsAlone(option.context, `Option ${option.label}'s context`);
-}
-
-/** Writes the work the session hands a section's agent, with how to do it and what to report back. */
-function workRequest(brief: string): string {
-  return [
-    "The asking session hands you this section's work. Do it with read-only checks, and spikes in a temporary folder; edit no repo files. Then reply with a report for the session, at most 15 lines: what holds, what conflicts and why, each fact a spike proved with the command that reproduces it, and each file you wrote.",
-    `Its brief: ${brief}`,
-  ].join("\n\n");
 }
 
 /** Writes the choices an agent offered as a message of its thread, its prompt as the words. */
