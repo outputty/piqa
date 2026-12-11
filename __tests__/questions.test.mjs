@@ -18,6 +18,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const EXTENSION = join(ROOT, "extensions/index.ts");
 // The end-to-end cases run real pi on Haiku through the Claude bridge, as installed by `pi install npm:@outputty/pi`.
 const BRIDGE = join(homedir(), ".pi/agent/npm/node_modules/pi-claude-bridge");
+// The session's background subagents, as @outputty/pi installs them beside this package.
+const SUBAGENTS = join(homedir(), ".pi/agent/npm/node_modules/pi-subagents/bundle/index.js");
 const MODEL = "claude-bridge/claude-haiku-5-5";
 const started = [];
 // A failed assertion leaves its pi running; ending every child here keeps one failure from hanging the whole run.
@@ -41,10 +43,23 @@ function startPi({
   agentDir = sandboxAgentDir(),
   env = {},
   model = MODEL,
+  extensions = [],
 } = {}) {
   const child = spawn(
     "pi",
-    ["--mode", "rpc", "--no-session", "--no-extensions", "-e", BRIDGE, "-e", EXTENSION, "--model", model],
+    [
+      "--mode",
+      "rpc",
+      "--no-session",
+      "--no-extensions",
+      "-e",
+      BRIDGE,
+      "-e",
+      EXTENSION,
+      ...extensions.flatMap((path) => ["-e", path]),
+      "--model",
+      model,
+    ],
     {
       cwd,
       env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, OUTPUTTY_QUESTIONS_WINDOW: "hidden", ...env },
@@ -1481,7 +1496,7 @@ describe("the questions extension in a real pi session", { timeout: 240_000 }, (
     assert.match(section, /Final answer to Q2 \(Where do files land\?\): S3/);
     assert.match(
       section,
-      /Every question in section Export is answered\. Hand that section's work to its agent with section_work/,
+      /Every question in section Export is answered\. Run that section's checks and spikes in one background subagent/,
     );
   });
 
@@ -1735,10 +1750,10 @@ describe("a question's example", { timeout: 120_000 }, () => {
 });
 
 describe("a section's work", { timeout: 240_000 }, () => {
-  test("a section's last answer hands its checks to the section's agent, whose report reaches the session, which runs no commands of its own", async () => {
+  test("a section's last answer has the session run its checks in a background subagent the user can see, with no hidden agent of its own", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "questions-"));
     writeFileSync(join(cwd, "reports.ts"), "export const rows = [{ id: 1, total: 9.5 }, { id: 2, total: 12 }];\n");
-    const pi = startPi({ cwd });
+    const pi = startPi({ cwd, extensions: [SUBAGENTS] });
     pi.prompt(
       "We are adding a table export to a reports app; reports.ts holds its rows. Call the ask tool twice, not blocking: question 'Which export format?' with options CSV and Parquet, section Export; then question 'Which delimiter?' with options comma and semicolon, section Export. Then say only DONE.",
     );
@@ -1747,22 +1762,15 @@ describe("a section's work", { timeout: 240_000 }, () => {
     pi.prompt("@Q1 a");
     await pi.next(settled);
     pi.prompt("@Q2 a");
-    const report = await pi.next(
-      (record) =>
-        record.type === "message_end" &&
-        record.message.role === "custom" &&
-        record.message.customType === "section-report",
-    );
-    await pi.next(settled);
+    await pi.next((record) => record.type === "tool_execution_start" && record.toolName === "subagent");
     pi.stop();
 
     const tools = pi.records
       .slice(beforeAnswers)
       .filter((record) => record.type === "tool_execution_start")
       .map((record) => record.toolName);
-    assert.ok(tools.includes("section_work"), tools.join(", "));
+    assert.ok(!tools.includes("section_work"), tools.join(", "));
     assert.ok(!tools.includes("bash") && !tools.includes("read"), tools.join(", "));
-    assert.match(report.message.content, /^Section Export's agent reports on the work you handed it:/);
   });
 });
 
