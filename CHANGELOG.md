@@ -1,5 +1,11 @@
 # @outputty/piqa
 
+## 0.9.0
+
+### Minor Changes
+
+- A question's and a section's agent read every question of the session as it stands now, with its answer and discussion, through a `read_questions` tool, so they can infer an answer from a related question.
+
 ## 0.8.0
 
 ### Minor Changes
