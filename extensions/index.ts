@@ -491,6 +491,7 @@ class QuestionSession {
     const agent = new QuestionAgent({
       cwd: ctx.cwd,
       model: this.agentModelOf(ctx),
+      record: this.recordFile(),
       onReply: (text) => this.receive(code, text),
       onError: (message) => this.fail(code, message),
       onRevise: (revision) => this.revise(code, revision),
@@ -588,6 +589,7 @@ class QuestionSession {
     const agent = new QuestionAgent({
       cwd: ctx.cwd,
       model: this.agentModelOf(ctx),
+      record: this.recordFile(),
       scope: "section",
       onReply: (text) => {
         this.thinking.delete(key);
@@ -652,7 +654,7 @@ class QuestionSession {
       return `${question.code}${question.parent ? ` (follows ${question.parent})` : ""}: ${question.question} [${state}]${options.length ? " - options " + options.join(", ") : ""}`;
     });
     return [
-      `You are the agent for section ${name}, a group of questions a pi session asked the user while it keeps working. Help the user understand the section: answer what they ask, explain its context, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user asks to expand or correct the section's context, rewrite its preamble with revise_section. When they ask to change one of its questions, rewrite it with revise_question and its code; only open questions in this section can change. When you put a question to them whose reply would be a pick, such as yes or no or one of a few, offer it with offer_choices rather than asking them to type; answer their own questions in words.`,
+      `You are the agent for section ${name}, a group of questions a pi session asked the user while it keeps working. Help the user understand the section: answer what they ask, explain its context, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user asks to expand or correct the section's context, rewrite its preamble with revise_section. When they ask to change one of its questions, rewrite it with revise_question and its code; only open questions in this section can change. When you put a question to them whose reply would be a pick, such as yes or no or one of a few, offer it with offer_choices rather than asking them to type; answer their own questions in words. read_questions gives every question of the session as it stands now, with its answer and discussion: when the user points at another question or its answer, read it and work from what it says.`,
       ...(section.preamble ? [`The section's preamble: ${section.preamble}`] : []),
       `Its questions:\n${questions.join("\n")}`,
       `What the asking session was doing:\n${this.sessionContext(ctx)}`,
@@ -774,7 +776,7 @@ class QuestionSession {
   private brief(question: Question, text: string, ctx: ExtensionContext): string {
     const parent = question.parent ? this.board.get(question.parent) : undefined;
     return [
-      `You are the agent for question ${question.code}, asked by a pi session that keeps working while the user decides. Help the user decide: answer what they ask about this question, show examples, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user's clarifying questions show that the question, its example or its options are unclear, incomplete or wrong, rewrite them with revise_question, deleting wrong options; the user is reading the question and sees the revision at once. When the user's message states their choice, answer the question for them with answer_question; when their choice matches no option, offer to add it as a new option and answer once they agree. When you put a question to them whose reply would be a pick, such as yes or no or one of a few, offer it with offer_choices rather than asking them to type; answer their own questions in words.${question.status === "final" ? ` It is answered: ${question.answer}${question.notes ? " - " + question.notes : ""}; answer_question replaces that answer.` : ""}`,
+      `You are the agent for question ${question.code}, asked by a pi session that keeps working while the user decides. Help the user decide: answer what they ask about this question, show examples, and run read-only checks or spikes that settle a fact. Edit no repo files. When the user's clarifying questions show that the question, its example or its options are unclear, incomplete or wrong, rewrite them with revise_question, deleting wrong options; the user is reading the question and sees the revision at once. When the user's message states their choice, answer the question for them with answer_question; when their choice matches no option, offer to add it as a new option and answer once they agree. When you put a question to them whose reply would be a pick, such as yes or no or one of a few, offer it with offer_choices rather than asking them to type; answer their own questions in words. read_questions gives every question of the session as it stands now, with its answer and discussion: when the user points at another question or its answer, or this question depends on others, read them and work from what they say.${question.status === "final" ? ` It is answered: ${question.answer}${question.notes ? " - " + question.notes : ""}; answer_question replaces that answer.` : ""}`,
       `Question ${question.code}: ${question.question}`,
       ...(question.description ? [`About it: ${question.description}`] : []),
       ...(question.example ? [`Example: ${question.example}`] : []),
@@ -924,6 +926,11 @@ class QuestionSession {
   }
 
   /** Describes this session's questions as the file the store keeps. */
+  /** Returns the file this session's record is saved in, or nothing before the session has a store. */
+  private recordFile(): string | undefined {
+    return this.store?.pathOf(this.requireContext().sessionManager.getSessionId());
+  }
+
   private record(): QuestionRecord {
     const sessionManager = this.requireContext().sessionManager;
     return {

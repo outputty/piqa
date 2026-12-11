@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { Revision } from "./board.ts";
 import { newestOfFamily } from "./models.ts";
-import { AGENT_SCOPE_ENV } from "./revise.ts";
+import { AGENT_SCOPE_ENV, QUESTIONS_RECORD_ENV } from "./revise.ts";
 
 /** The environment flag a question agent runs under, so it registers no questions panel of its own. */
 export const QUESTION_AGENT_ENV = "OUTPUTTY_QUESTION_AGENT";
@@ -28,6 +28,8 @@ export interface QuestionAgentOptions {
   model?: string;
   onReply: (text: string) => void;
   onError: (message: string) => void;
+  /** The session's saved record, which `read_questions` reads every question, answer and discussion from. */
+  record?: string;
   /** Which page the agent serves; a section's agent revises any of its questions and the section's preamble. */
   scope?: "question" | "section";
   /** Called with each revision the agent makes with `revise_question`; a section's agent names the question's code. */
@@ -93,7 +95,12 @@ export class QuestionAgent {
     const model = this.options.model ? ["--model", this.options.model] : [];
     const child = spawn("pi", ["--mode", "rpc", "--no-session", "-e", REVISE_EXTENSION, ...model], {
       cwd: this.options.cwd,
-      env: { ...process.env, [QUESTION_AGENT_ENV]: "1", [AGENT_SCOPE_ENV]: this.options.scope ?? "question" },
+      env: {
+        ...process.env,
+        [QUESTION_AGENT_ENV]: "1",
+        [AGENT_SCOPE_ENV]: this.options.scope ?? "question",
+        ...(this.options.record ? { [QUESTIONS_RECORD_ENV]: this.options.record } : {}),
+      },
       stdio: ["pipe", "pipe", "ignore"],
     });
     child.stdout?.setEncoding("utf8");
