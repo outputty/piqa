@@ -10,7 +10,7 @@ const SUMMARY_TIMEOUT_MS = 60_000;
 /** How a summary is written: in which folder and on which model. */
 export interface SummaryOptions {
   cwd: string;
-  /** `provider/id` of a small model, such as `claude-bridge/claude-haiku-5-5`; pi's default when absent. */
+  /** `provider/id` of the model summaries run on, such as `antigravity-acp/gemini-4-hydrogen`; pi's default when absent. */
   model?: string;
 }
 
@@ -66,12 +66,12 @@ function summaryLines(output: string): string {
 }
 
 /**
- * Picks the small model summaries run on: a Haiku of the session's provider, else any Haiku, else the session's own.
+ * Picks the small model summaries run on: a Hydrogen of the session's provider, else any Hydrogen, else the session's own.
  *
  * Examples:
- *   summaryModel(["claude-bridge/claude-haiku-4-5", "claude-bridge/claude-haiku-5-5"], "claude-bridge/claude-opus-5-5");
- *   // "claude-bridge/claude-haiku-5-5"
+ *   summaryModel(["antigravity-acp/gemini-4-hydrogen", "claude-bridge/claude-opus-5-5"], "claude-bridge/claude-opus-5-5");
+ *   // "antigravity-acp/gemini-4-hydrogen"
  */
 export function summaryModel(available: string[], session: string | undefined): string | undefined {
-  return newestOfFamily(/haiku/i, available, session);
+  return newestOfFamily(/hydrogen/i, available, session);
 }

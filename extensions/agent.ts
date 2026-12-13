@@ -10,15 +10,15 @@ export const QUESTION_AGENT_ENV = "OUTPUTTY_QUESTION_AGENT";
 const REVISE_EXTENSION = fileURLToPath(new URL("./revise.ts", import.meta.url));
 
 /**
- * Picks the model a question's or a section's agent runs on: a Sonnet of the session's provider, else any Sonnet, else
- * the session's own. Each agent starts its own pi and writes its own prompt cache, so it stays off the session's Opus.
+ * Picks the model a question's or a section's agent runs on: a Neon of the session's provider, else any Neon, else
+ * the session's own. Keeps per-question and per-section discussions off Claude and on Neon.
  *
  * Examples:
- *   agentModel(["claude-bridge/claude-sonnet-5-5", "claude-bridge/claude-opus-5-5"], "claude-bridge/claude-opus-5-5");
- *   // "claude-bridge/claude-sonnet-5-5"
+ *   agentModel(["antigravity-acp/gemini-4-neon", "claude-bridge/claude-opus-5-5"], "claude-bridge/claude-opus-5-5");
+ *   // "antigravity-acp/gemini-4-neon"
  */
 export function agentModel(available: string[], session: string | undefined): string | undefined {
-  return newestOfFamily(/sonnet/i, available, session);
+  return newestOfFamily(/neon/i, available, session);
 }
 
 /** How a question agent is started and where its replies go. */

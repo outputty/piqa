@@ -456,7 +456,7 @@ class QuestionSession {
     return agentModel(available, ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
   }
 
-  /** Starts the agent for one question, on a Sonnet as `agentModel` picks it. */
+  /** Starts the agent for one question, on a Neon as `agentModel` picks it. */
   private startAgent(code: string, ctx: ExtensionContext): QuestionAgent {
     const agent = new QuestionAgent({
       cwd: ctx.cwd,

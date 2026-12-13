@@ -1,10 +1,10 @@
 /**
- * Picks the newest model of one family, such as Haiku or Sonnet: one of the session's provider, else any, else the
- * session's own model. A cheaper family than the session's keeps the side work piqa starts off the session's model.
+ * Picks the newest model of one family, such as Hydrogen or Neon: one of the session's provider, else any, else the
+ * session's own model. Keeps the side work piqa starts off Claude and on Hydrogen or Neon.
  *
  * Examples:
- *   newestOfFamily(/sonnet/i, ["claude-bridge/claude-sonnet-5", "claude-bridge/claude-sonnet-5-5"], "claude-bridge/claude-opus-5-5");
- *   // "claude-bridge/claude-sonnet-5-5"
+ *   newestOfFamily(/neon/i, ["antigravity-acp/gemini-4-neon", "claude-bridge/claude-opus-5-5"], "claude-bridge/claude-opus-5-5");
+ *   // "antigravity-acp/gemini-4-neon"
  */
 export function newestOfFamily(family: RegExp, available: string[], session: string | undefined): string | undefined {
   const members = available.filter((model) => family.test(model)).sort();
