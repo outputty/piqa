@@ -1,5 +1,11 @@
 # @outputty/piqa
 
+## 0.11.0
+
+### Minor Changes
+
+- Run question and section agents on Neon and round summaries on Hydrogen instead of Claude Sonnet/Haiku.
+
 ## 0.10.0
 
 ### Minor Changes

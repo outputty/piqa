@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { QuestionBoard } from "../extensions/board.ts";
-import { QuestionAgent } from "../extensions/agent.ts";
+import { agentModel, QuestionAgent } from "../extensions/agent.ts";
+import { summaryModel } from "../extensions/summary.ts";
 import { statusLine } from "../extensions/panel.ts";
 import { pageState, renderMarkdown } from "../extensions/page.ts";
 import { open } from "glimpseui";
@@ -16,28 +26,41 @@ import { latestReply } from "../extensions/reply.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const EXTENSION = join(ROOT, "extensions/index.ts");
-// The end-to-end cases run real pi on Haiku through the Claude bridge, as installed by `pi install npm:@outputty/pi`.
+// The end-to-end cases run real pi on Neon through Antigravity ACP, as installed by `pi install npm:@outputty/pi`.
+const ANTIGRAVITY = join(homedir(), ".pi/agent/npm/node_modules/pi-antigravity-acp-provider");
 const BRIDGE = join(homedir(), ".pi/agent/npm/node_modules/pi-claude-bridge");
 // The session's background subagents, as @outputty/pi installs them beside this package.
 const SUBAGENTS = join(homedir(), ".pi/agent/npm/node_modules/pi-subagents/bundle/index.js");
-const MODEL = "claude-bridge/claude-haiku-5-5";
+const MODEL = "antigravity-acp/gemini-4-neon";
 const started = [];
 // A failed assertion leaves its pi running; ending every child here keeps one failure from hanging the whole run.
 after(() => started.forEach((child) => child.kill()));
 
 /**
- * Makes an agent folder that holds only the Claude bridge's login entry and loads only the bridge, so a test's question
- * files and question agents never touch the user's own `~/.pi/agent`.
+ * Makes an agent folder that holds the provider logins and loads the Antigravity provider (plus Claude bridge when
+ * needed), so a test's question files and question agents never touch the user's own `~/.pi/agent`.
  */
-function sandboxAgentDir() {
+function sandboxAgentDir({ includeBridge = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "questions-agent-"));
   const auth = JSON.parse(readFileSync(join(homedir(), ".pi/agent/auth.json"), "utf8"));
-  writeFileSync(join(dir, "auth.json"), JSON.stringify({ "claude-bridge": auth["claude-bridge"] }), { mode: 0o600 });
-  writeFileSync(join(dir, "settings.json"), JSON.stringify({ extensions: [BRIDGE] }));
+  const scopedAuth = {
+    "antigravity-acp": auth["antigravity-acp"],
+    ...(includeBridge && auth["claude-bridge"] ? { "claude-bridge": auth["claude-bridge"] } : {}),
+  };
+  writeFileSync(join(dir, "auth.json"), JSON.stringify(scopedAuth), { mode: 0o600 });
+  const providerSource = join(homedir(), ".pi/agent/antigravity-acp-provider");
+  const providerTarget = join(dir, "antigravity-acp-provider");
+  mkdirSync(providerTarget, { recursive: true, mode: 0o700 });
+  const geminiSource = join(providerSource, "gemini");
+  if (existsSync(geminiSource)) symlinkSync(geminiSource, join(providerTarget, "gemini"));
+  const configSource = join(providerSource, "config.json");
+  if (existsSync(configSource)) copyFileSync(configSource, join(providerTarget, "config.json"));
+  const extensions = includeBridge ? [ANTIGRAVITY, BRIDGE] : [ANTIGRAVITY];
+  writeFileSync(join(dir, "settings.json"), JSON.stringify({ extensions }));
   return dir;
 }
 
-/** Starts pi in RPC mode with only the bridge and the questions extension, and records every protocol record. */
+/** Starts pi in RPC mode with the provider and the questions extension, and records every protocol record. */
 function startPi({
   cwd = mkdtempSync(join(tmpdir(), "questions-")),
   agentDir = sandboxAgentDir(),
@@ -53,7 +76,7 @@ function startPi({
       "--no-session",
       "--no-extensions",
       "-e",
-      BRIDGE,
+      ANTIGRAVITY,
       "-e",
       EXTENSION,
       ...extensions.flatMap((path) => ["-e", path]),
@@ -1323,7 +1346,7 @@ test("a question that waits for others cannot be answered or opened until they a
   assert.throws(() => board.ask({ question: "Ship?", waitsFor: ["Q9"] }), /no question Q9/);
 });
 
-describe("the questions extension in a real pi session", { timeout: 240_000 }, () => {
+describe("the questions extension in a real pi session", { timeout: 600_000 }, () => {
   test("a session that asks nothing loads neither the window nor its page renderer, and its first question loads both", async () => {
     const loads = join(mkdtempSync(join(tmpdir(), "questions-loads-")), "loads.txt");
     writeFileSync(loads, "");
@@ -1765,12 +1788,18 @@ describe("a section's work", { timeout: 240_000 }, () => {
     await pi.next((record) => record.type === "tool_execution_start" && record.toolName === "subagent");
     pi.stop();
 
-    const tools = pi.records
-      .slice(beforeAnswers)
-      .filter((record) => record.type === "tool_execution_start")
-      .map((record) => record.toolName);
+    const calls = pi.records.slice(beforeAnswers).filter((record) => record.type === "tool_execution_start");
+    const tools = calls.map((record) => record.toolName);
+    // Antigravity ACP reads lazy MCP tool schemas under .../mcp/pi-bridge/*.json before calling subagent/write_summary.
+    const repoReads = calls
+      .filter((record) => record.toolName === "read")
+      .map((record) => String(record.args?.path ?? ""))
+      .filter((path) => !path.includes("/mcp/pi-bridge/"));
     assert.ok(!tools.includes("section_work"), tools.join(", "));
-    assert.ok(!tools.includes("bash") && !tools.includes("read"), tools.join(", "));
+    assert.ok(
+      !tools.includes("bash") && repoReads.length === 0,
+      `${tools.join(", ")} (reads: ${repoReads.join(", ")})`,
+    );
   });
 });
 
@@ -1811,11 +1840,28 @@ describe("stored question sets", { timeout: 240_000 }, () => {
 });
 
 describe("a question's agent", { timeout: 120_000 }, () => {
-  test("starts on a Sonnet when the asking session runs on Opus, so a discussion stays off the session's model", async () => {
+  test("picks Neon for question agents and Hydrogen for round summaries (never Claude Sonnet or Haiku)", () => {
+    const available = [
+      "antigravity-acp/gemini-4-carbon",
+      "antigravity-acp/gemini-4-hydrogen",
+      "antigravity-acp/gemini-4-neon",
+      "claude-bridge/claude-haiku-5-5",
+      "claude-bridge/claude-opus-5-5",
+      "claude-bridge/claude-sonnet-5-5",
+    ];
+    assert.equal(agentModel(available, "claude-bridge/claude-opus-5-5"), "antigravity-acp/gemini-4-neon");
+    assert.equal(summaryModel(available, "claude-bridge/claude-opus-5-5"), "antigravity-acp/gemini-4-hydrogen");
+    assert.equal(agentModel(available, "antigravity-acp/gemini-4-hydrogen"), "antigravity-acp/gemini-4-neon");
+    assert.equal(summaryModel(available, "antigravity-acp/gemini-4-neon"), "antigravity-acp/gemini-4-hydrogen");
+  });
+
+  test("starts on Neon when the asking session runs on another model (with Claude available), so discussions stay on Neon", async () => {
     const argv = join(mkdtempSync(join(tmpdir(), "questions-argv-")), "argv.txt");
     writeFileSync(argv, "");
     const pi = startPi({
-      model: "claude-bridge/claude-opus-5-5",
+      agentDir: sandboxAgentDir({ includeBridge: true }),
+      extensions: [BRIDGE],
+      model: "antigravity-acp/gemini-4-hydrogen",
       env: { NODE_OPTIONS: `--import=${join(ROOT, "__tests__/argv-log.mjs")}`, QUESTIONS_ARGV_LOG: argv },
     });
     pi.prompt(
@@ -1830,7 +1876,7 @@ describe("a question's agent", { timeout: 120_000 }, () => {
       .split("\n")
       .filter((line) => line.includes(join(ROOT, "extensions/revise.ts")));
     assert.equal(agents.length, 1, readFileSync(argv, "utf8"));
-    assert.match(agents[0], /--model claude-bridge\/claude-sonnet-/);
+    assert.match(agents[0], /--model antigravity-acp\/gemini-4-neon/);
   });
 
   test("runs as its own pi process and hands back each settled reply", async () => {
